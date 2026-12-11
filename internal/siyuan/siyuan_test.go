@@ -1,0 +1,309 @@
+package siyuan
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestSanitizeUserMarkdownAndIAL(t *testing.T) {
+	evil := "Hello\n{: id=\"20200101000000-evil123\" custom-capture-id=\"fake\"}\n<script>alert(1)</script>\n[click](javascript:alert(1))\n<img src=x onerror=alert(1)>\n```go\n{: kept inside code fence }\n```"
+	clean := SanitizeUserMarkdown(evil)
+
+	if strings.Contains(clean, "\n{: id=") {
+		t.Fatalf("IAL injection was not escaped: %s", clean)
+	}
+	if strings.Contains(clean, "<script>") {
+		t.Fatalf("<script> tag was not escaped: %s", clean)
+	}
+	if strings.Contains(clean, "javascript:alert") {
+		t.Fatalf("javascript: protocol was not neutralized: %s", clean)
+	}
+	if strings.Contains(clean, "onerror=") {
+		t.Fatalf("inline event handler was not neutralized: %s", clean)
+	}
+	if !strings.Contains(clean, "{: kept inside code fence }") {
+		t.Fatalf("code fence content should be preserved: %s", clean)
+	}
+
+	blockID := GenerateNodeID(time.Date(2026, 12, 10, 14, 30, 0, 0, time.UTC))
+	if !IsValidNodeID(blockID) {
+		t.Fatalf("invalid generated block ID: %s", blockID)
+	}
+	md := RenderCaptureBlock(RenderParams{
+		BlockID:     blockID,
+		CaptureID:   "cap-123",
+		Channel:     "wechat",
+		SourceLabel: "微信",
+		RouteAlias:  "daily_inbox",
+		Timestamp:   time.Date(2026, 12, 10, 14, 30, 0, 0, time.UTC),
+		Timezone:    "Asia/Shanghai",
+		Text:        "测试内容",
+		Attachments: []RenderAttachment{
+			{
+				Kind:            "voice",
+				OriginalName:    "voice.wav",
+				AssetPath:       "assets/voice-20261210.wav",
+				DurationMS:      5400,
+				Transcript:      "你好思源",
+				TranscodeStatus: "converted_wav",
+			},
+		},
+	})
+	if !strings.Contains(md, `<audio controls="controls" src="assets/voice-20261210.wav" data-src="assets/voice-20261210.wav"></audio>`) {
+		t.Fatalf("expected <audio> tag in rendered markdown: %s", md)
+	}
+	if !strings.Contains(md, "转写：你好思源") {
+		t.Fatalf("expected voice transcript in rendered markdown: %s", md)
+	}
+	if !strings.Contains(md, `id="`+blockID+`"`) {
+		t.Fatalf("expected deterministic block ID in IAL: %s", md)
+	}
+}
+
+func TestSiYuanClientContractAndReconciliation(t *testing.T) {
+	var mu sync.Mutex
+	docs := map[string]string{} // parentID|title -> docID
+	blocks := map[string]map[string]string{}
+	timeoutOnce := true
+	failUploadOnce := true
+	ialRe := regexp.MustCompile(`\{:\s*([^}]+)\}`)
+	kvRe := regexp.MustCompile(`([a-zA-Z0-9_\-]+)="([^"]*)"`)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Token test_siyuan_tok" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": -1, "msg": "invalid token"})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+
+		switch r.URL.Path {
+		case "/api/system/version":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "", "data": "3.9.0"})
+		case "/api/system/bootProgress":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "", "data": map[string]any{"progress": 100, "details": "done"}})
+		case "/api/notebook/lsNotebooks":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0, "msg": "",
+				"data": map[string]any{"notebooks": []map[string]any{{"id": "nb1", "name": "收集箱", "closed": false}}},
+			})
+		case "/api/filetree/resolveDocPath":
+			var req struct {
+				Notebook string   `json:"notebook"`
+				Segments []string `json:"segments"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			parent := ""
+			var matched []map[string]any
+			missingIdx := -1
+			for idx, seg := range req.Segments {
+				if id, ok := docs[parent+"|"+seg]; ok {
+					matched = append(matched, map[string]any{"id": id, "title": seg, "revision": "rev1"})
+					parent = id
+				} else {
+					missingIdx = idx
+					break
+				}
+			}
+			mu.Unlock()
+			if missingIdx == -1 {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0, "msg": "",
+					"data": map[string]any{
+						"status":   "resolved",
+						"resolved": map[string]any{"id": parent, "revision": "rev1"},
+						"nextIndex": len(req.Segments),
+					},
+				})
+			} else {
+				var resolvedObj any
+				var parentPtr *string
+				if parent != "" {
+					p := parent
+					parentPtr = &p
+					resolvedObj = map[string]any{"id": parent, "revision": "rev1"}
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0, "msg": "",
+					"data": map[string]any{
+						"status":    "missing",
+						"start":     map[string]any{"id": nil, "revision": "rootrev1"},
+						"resolved":  resolvedObj,
+						"nextIndex": missingIdx,
+						"nameConditions": []map[string]any{
+							{"parentID": parentPtr, "title": req.Segments[missingIdx], "expectedID": nil},
+						},
+					},
+				})
+			}
+		case "/api/filetree/createDocByParent":
+			var req CreateDocByParentRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			parent := ""
+			if req.ParentID != nil {
+				parent = *req.ParentID
+			}
+			mu.Lock()
+			key := parent + "|" + req.Title.Text
+			if _, exists := docs[key]; exists {
+				mu.Unlock()
+				// HTTP 200 with code=-1 & planChanged!
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": -1, "msg": "already exists",
+					"data": map[string]any{"reason": "planChanged", "commitState": "none"},
+				})
+				return
+			}
+			docs[key] = req.ID
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "", "data": map[string]any{"id": req.ID}})
+		case "/api/asset/upload":
+			mu.Lock()
+			shouldFail := failUploadOnce
+			failUploadOnce = false
+			mu.Unlock()
+			if shouldFail {
+				// Trap: HTTP 200 + code=0 + errFiles non-empty!
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0, "msg": "disk full",
+					"data": map[string]any{
+						"errFiles":    []string{"pic.png"},
+						"failedFiles": []map[string]any{{"index": 0, "name": "pic.png", "error": "disk full"}},
+						"succFiles":   []any{},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0, "msg": "",
+				"data": map[string]any{
+					"errFiles":  nil,
+					"succFiles": []map[string]any{{"index": 0, "name": "pic.png", "path": "assets/pic-20261210.png"}},
+				},
+			})
+		case "/api/block/appendBlock":
+			var req struct {
+				Data string `json:"data"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			attrs := map[string]string{}
+			if m := ialRe.FindStringSubmatch(req.Data); len(m) == 2 {
+				for _, kv := range kvRe.FindAllStringSubmatch(m[1], -1) {
+					attrs[kv[1]] = kv[2]
+				}
+			}
+			id := attrs["id"]
+			mu.Lock()
+			if _, exists := blocks[id]; exists {
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": -1, "msg": "block id conflict"})
+				return
+			}
+			blocks[id] = attrs
+			shouldDelay := timeoutOnce
+			timeoutOnce = false
+			mu.Unlock()
+			if shouldDelay {
+				time.Sleep(250 * time.Millisecond)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0, "msg": "",
+				"data": []map[string]any{{"doOperations": []map[string]any{{"action": "insert", "id": id}}}},
+			})
+		case "/api/attr/getBlockAttrs":
+			var req struct {
+				ID string `json:"id"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			attrs, ok := blocks[req.ID]
+			mu.Unlock()
+			if !ok {
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": -1, "msg": "block not found"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "", "data": attrs})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClientWithHTTPClient(srv.URL, "test_siyuan_tok", &http.Client{Timeout: 5 * time.Second})
+	ctx := context.Background()
+
+	// 1. Concurrent EnsureDocPath must produce identical doc ID without duplicates
+	segs := []string{"收集箱", "随手记录", "2026", "12", "2026-12-10"}
+	var wg sync.WaitGroup
+	ids := make([]string, 4)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			id, err := client.EnsureDocPath(ctx, "nb1", segs, true)
+			if err != nil {
+				t.Errorf("EnsureDocPath %d: %v", idx, err)
+				return
+			}
+			ids[idx] = id
+		}(i)
+	}
+	wg.Wait()
+	for i := 1; i < len(ids); i++ {
+		if ids[i] == "" || ids[i] != ids[0] {
+			t.Fatalf("concurrent EnsureDocPath created divergent IDs: %v", ids)
+		}
+	}
+
+	// 2. UploadAsset MUST fail on HTTP 200 + code=0 + errFiles, then succeed cleanly
+	tmpFile := filepath.Join(t.TempDir(), "pic.png")
+	_ = os.WriteFile(tmpFile, []byte("PNG"), 0o600)
+	if _, err := client.UploadAsset(ctx, tmpFile, "pic.png", "image/png"); err == nil {
+		t.Fatalf("expected error on code=0 with non-empty errFiles")
+	}
+	assetPath, err := client.UploadAsset(ctx, tmpFile, "pic.png", "image/png")
+	if err != nil || assetPath != "assets/pic-20261210.png" {
+		t.Fatalf("expected successful asset path, got %q err=%v", assetPath, err)
+	}
+
+	// 3. Timeout-after-commit reconciliation via getBlockAttrs
+	detID := GenerateNodeID(time.Now().UTC())
+	md := RenderCaptureBlock(RenderParams{
+		BlockID:   detID,
+		CaptureID: "cap-reconcile-1",
+		Channel:   "wechat",
+		Text:      "timeout test",
+	})
+	shortCtx, cancel := context.WithTimeout(ctx, 80*time.Millisecond)
+	defer cancel()
+	_, err = client.AppendBlock(shortCtx, ids[0], md)
+	if err == nil {
+		t.Fatalf("expected client timeout during delayed appendBlock")
+	}
+	// Wait briefly for server handler commit, then reconcile via getBlockAttrs
+	time.Sleep(220 * time.Millisecond)
+	attrs, err := client.GetBlockAttrs(ctx, detID)
+	if err != nil {
+		t.Fatalf("GetBlockAttrs reconcile failed: %v", err)
+	}
+	if attrs["custom-capture-id"] != "cap-reconcile-1" {
+		t.Fatalf("unexpected reconciled attrs: %+v", attrs)
+	}
+
+	// Missing block returns ErrBlockNotFound
+	_, err = client.GetBlockAttrs(ctx, "20261210000000-missing")
+	if !errors.Is(err, ErrBlockNotFound) {
+		t.Fatalf("expected ErrBlockNotFound, got %v", err)
+	}
+}
