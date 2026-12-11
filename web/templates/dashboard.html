@@ -1,0 +1,117 @@
+{{template "layout" .}}
+{{define "content"}}
+<div class="grid grid-3" style="margin-bottom:1rem;">
+  <div class="card" style="margin-bottom:0;">
+    <h3>核心服务 &amp; SQLite</h3>
+    <div><span class="badge badge-ok"><span class="dot"></span>运行正常 (WAL)</span></div>
+    <p class="hint" style="margin-top:0.5rem;">版本 v{{.AppVersion}} · 时区 {{.Runtime.Timezone}}</p>
+  </div>
+
+  <div class="card" style="margin-bottom:0;">
+    <h3>思源笔记连接</h3>
+    {{if .SiYuanOK}}
+      <div><span class="badge badge-ok"><span class="dot"></span>在线 (v{{.SiYuanVersion}})</span></div>
+      <p class="hint" style="margin-top:0.5rem;">目标笔记本：{{if .Runtime.NotebookName}}{{.Runtime.NotebookName}}{{else if .Runtime.NotebookID}}{{.Runtime.NotebookID}}{{else}}尚未选择{{end}}</p>
+    {{else}}
+      <div><span class="badge badge-warn"><span class="dot"></span>未就绪</span></div>
+      <p class="hint" style="margin-top:0.5rem;">{{.SiYuanDetail}} · <a href="/siyuan">前往配置</a></p>
+    {{end}}
+  </div>
+
+  <div class="card" style="margin-bottom:0;">
+    <h3>微信 ClawBot 渠道</h3>
+    {{if eq .WeChatState.Status "active"}}
+      <div><span class="badge badge-ok"><span class="dot"></span>长轮询监听中</span></div>
+      <p class="hint" style="margin-top:0.5rem;">Bot：<code>{{.WeChatState.AccountID}}</code></p>
+    {{else if eq .WeChatState.Status "auth_expired"}}
+      <div><span class="badge badge-err"><span class="dot"></span>会话已失效 (-14)</span></div>
+      <p class="hint" style="margin-top:0.5rem;"><a href="/channels">立即重新扫码</a></p>
+    {{else}}
+      <div><span class="badge badge-muted"><span class="dot"></span>未绑定</span></div>
+      <p class="hint" style="margin-top:0.5rem;"><a href="/channels">前往扫码绑定</a></p>
+    {{end}}
+  </div>
+</div>
+
+<div class="grid grid-4" style="margin-bottom:1rem;">
+  <div class="card" style="margin-bottom:0;">
+    <div class="stat-label">今日接收</div>
+    <div class="stat-value">{{.Stats.TodayTotal}}</div>
+  </div>
+  <div class="card" style="margin-bottom:0;">
+    <div class="stat-label">今日已归档</div>
+    <div class="stat-value" style="color:var(--ok);">{{.Stats.TodayCompleted}}</div>
+  </div>
+  <div class="card" style="margin-bottom:0;">
+    <div class="stat-label">队列待处理 / 重试</div>
+    <div class="stat-value">{{.Stats.PendingCount}} / {{.Stats.RetryingCount}}</div>
+  </div>
+  <div class="card" style="margin-bottom:0;">
+    <div class="stat-label">失败 / 待核对</div>
+    <div class="stat-value" style="color:{{if or (gt .Stats.FailedCount 0) (gt .Stats.UncertainCount 0)}}var(--err){{else}}var(--muted){{end}};">{{.Stats.FailedCount}} / {{.Stats.UncertainCount}}</div>
+  </div>
+</div>
+
+<div class="card">
+  <h2>随手快记（直达本地队列 → 思源笔记）</h2>
+  <form method="post" action="/capture" enctype="multipart/form-data">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <div class="field">
+      <label for="capture_text">内容（支持普通文本、URL 或 /todo /link /doc 指令）</label>
+      <textarea id="capture_text" name="text" placeholder="记录一条灵感、待办事项或链接……"></textarea>
+    </div>
+    <div class="grid grid-2">
+      <div class="field">
+        <label for="capture_route">目标路由</label>
+        <select id="capture_route" name="route">
+          <option value="auto">自动识别（默认归入当日随手记录）</option>
+          <option value="daily_inbox">当日随手记录</option>
+          <option value="todos">待办事项 (* [ ])</option>
+          <option value="bookmarks">网页收藏</option>
+          <option value="articles">创建独立长文文档</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="capture_file">可选附件（图片 / 文档 / 音视频）</label>
+        <input id="capture_file" name="file" type="file">
+      </div>
+    </div>
+    <button type="submit" class="btn">入队并归档至思源</button>
+  </form>
+</div>
+
+<div class="card">
+  <h2>最近归档记录</h2>
+  {{if .RecentMessages}}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>时间</th>
+          <th>渠道</th>
+          <th>类型</th>
+          <th>状态</th>
+          <th>目标文档</th>
+          <th>摘要</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{range .RecentMessages}}
+        <tr>
+          <td style="white-space:nowrap;">{{formatTime .CreatedAt $.Runtime.Timezone}}</td>
+          <td>{{.Channel}}</td>
+          <td><code>{{.MsgType}}</code></td>
+          <td><span class="badge {{statusClass .Status}}">{{.Status}}</span></td>
+          <td>{{if .SiYuanDocPath}}{{.SiYuanDocPath}}{{else}}<span class="muted">-</span>{{end}}</td>
+          <td>{{truncate .ContentText 64}}{{if .Attachments}} <span class="badge badge-muted">{{len .Attachments}} 附件</span>{{end}}</td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+  <div style="margin-top:0.75rem;"><a href="/queue">查看完整消息队列 →</a></div>
+  {{else}}
+  <p class="muted" style="margin:0;">暂无记录。配置好思源目标笔记本并绑定微信 ClawBot 后，发送任意消息即可自动归档。</p>
+  {{end}}
+</div>
+{{end}}

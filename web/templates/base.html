@@ -1,0 +1,60 @@
+{{define "layout"}}<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{.PageTitle}} · 思源快记 siyuan-capture</title>
+  <link rel="icon" href="/static/favicon.ico">
+  <link rel="icon" type="image/png" sizes="32x32" href="/static/icon-32.png">
+  <link rel="apple-touch-icon" sizes="192x192" href="/static/icon-192.png">
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/htmx.min.js" defer></script>
+</head>
+<body hx-headers='{"X-CSRF-Token": "{{.CSRFToken}}"}'>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/">
+        <img class="brand-icon" src="/static/icon-64.png" alt="siyuan-capture">
+        <span>
+          思源快记
+          <span class="brand-sub">siyuan-capture · 随处记录，归于思源</span>
+        </span>
+      </a>
+      <nav class="nav">
+        <a href="/" class="{{if eq .ActiveNav "dashboard"}}active{{end}}">概览与快记</a>
+        <a href="/channels" class="{{if eq .ActiveNav "channels"}}active{{end}}">渠道管理</a>
+        <a href="/siyuan" class="{{if eq .ActiveNav "siyuan"}}active{{end}}">思源与路由</a>
+        <a href="/queue" class="{{if eq .ActiveNav "queue"}}active{{end}}">队列与维护</a>
+        <form method="post" action="/logout" class="inline-form">
+          <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+          <button type="submit" class="link-btn">退出</button>
+        </form>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    {{if .MustChangePassword}}
+    <div class="alert alert-warn">
+      <strong>安全提醒：</strong>当前正在使用首次启动生成的一次性引导口令。请尽快前往
+      <a href="/queue#security">队列与维护 → 修改管理员密码</a> 设置您的个人密码。
+    </div>
+    {{end}}
+    {{if .WeChatAuthExpired}}
+    <div class="alert alert-err">
+      <strong>微信会话已失效（errcode=-14）：</strong>长轮询已自动熔断停止，请前往
+      <a href="/channels">渠道管理</a> 重新扫码绑定微信 ClawBot。
+    </div>
+    {{end}}
+    {{if .FlashOK}}
+    <div class="alert alert-ok">{{.FlashOK}}</div>
+    {{end}}
+    {{if .FlashErr}}
+    <div class="alert alert-err">{{.FlashErr}}</div>
+    {{end}}
+
+    {{block "content" .}}{{end}}
+  </main>
+</body>
+</html>
+{{end}}

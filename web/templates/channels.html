@@ -1,0 +1,72 @@
+{{template "layout" .}}
+{{define "content"}}
+<div class="card">
+  <h2>微信 ClawBot 渠道（iLink v3.0.0 · Phase 1 核心渠道）</h2>
+  <p class="muted" style="margin-top:0;font-size:0.9rem;">
+    通过腾讯官方 iLink Bot HTTP 协议主动出站长轮询，无需公网 IP、无需 OpenClaw、无需 AI 模型。二维码在本地内存生成，绝不外泄链接。
+  </p>
+
+  <div class="grid grid-2" style="margin-top:1rem;">
+    <div>
+      <h3>当前绑定状态</h3>
+      {{if .WeChatAccount}}
+        <p style="margin:0.35rem 0;">
+          状态：
+          {{if eq .WeChatAccount.Status "active"}}
+            <span class="badge badge-ok"><span class="dot"></span>已绑定 · 正常监听</span>
+          {{else if eq .WeChatAccount.Status "auth_expired"}}
+            <span class="badge badge-err"><span class="dot"></span>凭据已失效 (-14)，请重新扫码</span>
+          {{else}}
+            <span class="badge badge-muted">{{.WeChatAccount.Status}}</span>
+          {{end}}
+        </p>
+        <p class="hint">Bot ID：<code>{{.WeChatAccount.AccountID}}</code></p>
+        <p class="hint">接入域名：<code>{{.WeChatAccount.BaseURL}}</code></p>
+        <p class="hint">绑定主人 ID：<code>{{.WeChatAccount.OwnerUserID}}</code></p>
+        {{if .WeChatState.LastError}}
+          <div class="alert alert-warn" style="margin-top:0.5rem;">最近错误：{{.WeChatState.LastError}}</div>
+        {{end}}
+        <div class="actions" style="margin-top:0.75rem;">
+          <form method="post" action="/channels/wechat/unbind" class="inline-form">
+            <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+            <button type="submit" class="btn btn-danger btn-sm">解绑并停止监听</button>
+          </form>
+        </div>
+      {{else}}
+        <p><span class="badge badge-muted">尚未绑定微信 ClawBot</span></p>
+        <p class="hint">点击右侧按钮生成绑定二维码，使用手机微信（≥ 8.0.70）扫码确认；如触发手机安全 PIN 码校验，页面将实时弹出输入框。</p>
+      {{end}}
+    </div>
+
+    <div>
+      <h3>交互式扫码与 PIN 码绑定</h3>
+      {{template "wechat_qr_panel" .}}
+    </div>
+  </div>
+</div>
+
+{{if .WeChatAccount}}
+<div class="card">
+  <h2>发送者白名单（严格 Fail-Closed）</h2>
+  <p class="muted" style="margin-top:0;font-size:0.88rem;">
+    扫码成功后自动将扫码本人 <code>ilink_user_id</code> 设为唯一白名单。未授权发送者的消息绝不落盘正文，仅记录哈希脱敏审计。若列表留空则拒绝全部入站消息。
+  </p>
+  <form method="post" action="/channels/wechat/whitelist">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <div class="field">
+      <label for="allowed_senders">允许的微信发送者 ID（每行一个）</label>
+      <textarea id="allowed_senders" name="allowed_senders" style="min-height:80px;">{{.AllowedSendersText}}</textarea>
+    </div>
+    <button type="submit" class="btn">保存白名单</button>
+  </form>
+</div>
+{{end}}
+
+<div class="card">
+  <h2>后续规划渠道（Phase 2）</h2>
+  <p class="muted" style="margin:0;font-size:0.9rem;">
+    当前为 <strong>Phase 1 (MVP)</strong>，严格聚焦微信 ClawBot 全消息/媒体闭环（文本、链接、图片、普通文件、SILK→WAV 语音与原生转写、视频、引用）。
+    Telegram Bot 渠道与外部 HTTP 采集 API / iOS 快捷指令将在 Phase 2 交付。
+  </p>
+</div>
+{{end}}

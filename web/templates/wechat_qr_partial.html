@@ -1,0 +1,59 @@
+{{define "wechat_qr_panel"}}
+<div id="wechat-qr-panel"
+     {{if .BindSnap.Active}}hx-get="/channels/wechat/qr-panel" hx-trigger="every 2s" hx-swap="outerHTML"{{end}}>
+  <div style="margin-bottom:0.65rem;">
+    {{if eq .BindSnap.State "waiting_scan"}}
+      <span class="badge badge-warn"><span class="dot"></span>等待扫码</span>
+    {{else if eq .BindSnap.State "scanned"}}
+      <span class="badge badge-ok"><span class="dot"></span>已扫码，请在手机确认</span>
+    {{else if eq .BindSnap.State "need_pin"}}
+      <span class="badge badge-warn"><span class="dot"></span>需要输入手机 PIN 码</span>
+    {{else if eq .BindSnap.State "confirmed"}}
+      <span class="badge badge-ok"><span class="dot"></span>绑定成功</span>
+    {{else if eq .BindSnap.State "expired"}}
+      <span class="badge badge-err"><span class="dot"></span>二维码已过期</span>
+    {{else if eq .BindSnap.State "failed"}}
+      <span class="badge badge-err"><span class="dot"></span>绑定失败</span>
+    {{else}}
+      <span class="badge badge-muted">未启动</span>
+    {{end}}
+  </div>
+
+  <p style="margin:0.3rem 0 0.6rem;font-size:0.92rem;">{{.BindSnap.StatusText}}</p>
+  {{if .BindSnap.ErrorMsg}}
+    <div class="alert alert-err" style="padding:0.55rem 0.75rem;font-size:0.85rem;">{{.BindSnap.ErrorMsg}}</div>
+  {{end}}
+
+  {{if and .BindSnap.QRImageB64 (or (eq .BindSnap.State "waiting_scan") (eq .BindSnap.State "scanned") (eq .BindSnap.State "need_pin"))}}
+    <div class="qr-box">
+      <img src="data:image/png;base64,{{.BindSnap.QRImageB64}}" alt="微信 ClawBot 绑定二维码">
+    </div>
+  {{end}}
+
+  {{if .BindSnap.NeedsPIN}}
+    <div class="alert alert-warn" style="margin-top:0.5rem;">
+      <strong>请输入手机微信显示的 PIN 数字验证码：</strong>
+      <form method="post" action="/channels/wechat/bind/pin" style="margin-top:0.6rem;">
+        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+        <div class="actions">
+          <input type="text" name="verify_code" inputmode="numeric" pattern="[0-9A-Za-z]{4,12}" placeholder="例如 654321" required style="max-width:190px;">
+          <button type="submit" class="btn">提交 PIN 码</button>
+        </div>
+      </form>
+    </div>
+  {{end}}
+
+  <div class="actions" style="margin-top:0.65rem;">
+    <form method="post" action="/channels/wechat/bind/start" class="inline-form">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <button type="submit" class="btn">{{if .BindSnap.Active}}重新生成二维码{{else}}生成微信绑定二维码{{end}}</button>
+    </form>
+    {{if .BindSnap.Active}}
+    <form method="post" action="/channels/wechat/bind/cancel" class="inline-form">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <button type="submit" class="btn btn-secondary">取消</button>
+    </form>
+    {{end}}
+  </div>
+</div>
+{{end}}
