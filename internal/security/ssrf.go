@@ -1,0 +1,207 @@
+package security
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"strings"
+	"time"
+)
+
+var (
+	// WeChatAllowedHostSuffixes defines the strict HTTPS host allowlist for WeChat iLink & CDN.
+	WeChatAllowedHostSuffixes = []string{".weixin.qq.com"}
+	WeChatAllowedExactHosts   = []string{"ilinkai.weixin.qq.com", "novac2c.cdn.weixin.qq.com"}
+)
+
+var blockedPrefixes []netip.Prefix
+
+func init() {
+	cidrs := []string{
+		"0.0.0.0/8",       // Current network
+		"10.0.0.0/8",      // RFC 1918 private
+		"100.64.0.0/10",   // CGNAT / Tailscale
+		"127.0.0.0/8",     // Loopback
+		"169.254.0.0/16",  // Link-local / cloud metadata
+		"172.16.0.0/12",   // RFC 1918 private
+		"192.0.0.0/24",    // IETF protocol assignments
+		"192.168.0.0/16",  // RFC 1918 private
+		"198.18.0.0/15",   // Benchmark
+		"224.0.0.0/4",     // Multicast
+		"240.0.0.0/4",     // Reserved / broadcast
+		"::/128",          // Unspecified IPv6
+		"::1/128",         // Loopback IPv6
+		"fc00::/7",        // Unique local IPv6
+		"fe80::/10",       // Link-local IPv6
+		"ff00::/8",        // Multicast IPv6
+		"2001:db8::/32",   // Documentation
+		"::ffff:0:0/96",   // IPv4-mapped IPv6 (unwrapped separately too)
+	}
+	for _, c := range cidrs {
+		blockedPrefixes = append(blockedPrefixes, netip.MustParsePrefix(c))
+	}
+}
+
+// IsBlockedIP returns true if ip is loopback, private, link-local, CGNAT, multicast, or unspecified.
+func IsBlockedIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	addr = addr.Unmap()
+	if !addr.IsValid() || addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
+		return true
+	}
+	for _, p := range blockedPrefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsAllowedHost checks if host matches any exact domain or wildcard suffix (e.g. ".weixin.qq.com").
+func IsAllowedHost(host string, exactHosts, suffixes []string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "" {
+		return false
+	}
+	// Strip port if accidentally included
+	if parsedHost, _, err := net.SplitHostPort(h); err == nil {
+		h = parsedHost
+	}
+	// Reject IP literals directly
+	if net.ParseIP(h) != nil {
+		return false
+	}
+	for _, exact := range exactHosts {
+		if h == strings.ToLower(exact) {
+			return true
+		}
+	}
+	for _, suffix := range suffixes {
+		s := strings.ToLower(suffix)
+		if strings.HasPrefix(s, ".") && strings.HasSuffix(h, s) && len(h) > len(s) {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidateWeChatURL ensures rawURL is a valid HTTPS URL targeting *.weixin.qq.com without userinfo.
+func ValidateWeChatURL(rawURL string) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return nil, fmt.Errorf("invalid url: %w", err)
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return nil, fmt.Errorf("blocked non-HTTPS scheme %q", u.Scheme)
+	}
+	if u.User != nil {
+		return nil, errors.New("userinfo in URL is forbidden")
+	}
+	host := u.Hostname()
+	if !IsAllowedHost(host, WeChatAllowedExactHosts, WeChatAllowedHostSuffixes) {
+		return nil, fmt.Errorf("host %q is not in *.weixin.qq.com allowlist", host)
+	}
+	if port := u.Port(); port != "" && port != "443" {
+		return nil, fmt.Errorf("non-443 port %q is forbidden for WeChat endpoints", port)
+	}
+	return u, nil
+}
+
+// ValidateRedirectHost validates a WeChat scaned_but_redirect host before switching endpoints.
+func ValidateRedirectHost(redirectHost string) (string, error) {
+	h := strings.TrimSpace(redirectHost)
+	h = strings.TrimPrefix(h, "https://")
+	h = strings.TrimPrefix(h, "http://")
+	h = strings.TrimRight(h, "/")
+	if strings.ContainsAny(h, "/?#@") {
+		return "", fmt.Errorf("invalid redirect host %q", redirectHost)
+	}
+	if !IsAllowedHost(h, WeChatAllowedExactHosts, WeChatAllowedHostSuffixes) {
+		return "", fmt.Errorf("redirect host %q is not in *.weixin.qq.com allowlist", redirectHost)
+	}
+	return "https://" + h, nil
+}
+
+// SafeDialContext resolves hostnames via DNS, rejects any private/loopback/link-local IP,
+// and connects directly to the validated IP to prevent SSRF and DNS rebinding.
+func SafeDialContext(dialer *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	if dialer == nil {
+		dialer = &net.Dialer{
+			Timeout:   15 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid address %q: %w", addr, err)
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			if IsBlockedIP(ip) {
+				return nil, fmt.Errorf("SSRF blocked connection to private/reserved IP %s", ip.String())
+			}
+			return dialer.DialContext(ctx, network, addr)
+		}
+
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, fmt.Errorf("dns lookup %q: %w", host, err)
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("dns lookup %q returned no addresses", host)
+		}
+
+		// Reject if ANY resolved IP falls into a blocked range (prevents split-horizon / rebinding).
+		for _, ipAddr := range ips {
+			if IsBlockedIP(ipAddr.IP) {
+				return nil, fmt.Errorf("SSRF blocked host %q resolving to private/reserved IP %s", host, ipAddr.IP.String())
+			}
+		}
+
+		var lastErr error
+		for _, ipAddr := range ips {
+			target := net.JoinHostPort(ipAddr.IP.String(), port)
+			conn, dialErr := dialer.DialContext(ctx, network, target)
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		return nil, lastErr
+	}
+}
+
+// NewSafeExternalHTTPClient builds an http.Client for untrusted external/CDN endpoints:
+// enforces TLS 1.2+, blocks private/loopback IPs at dial time, and disables all HTTP redirects.
+func NewSafeExternalHTTPClient(timeout time.Duration) *http.Client {
+	transport := &http.Transport{
+		DialContext:           SafeDialContext(nil),
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          16,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		TLSClientConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+		},
+	}
+	return &http.Client{
+		Transport: transport,
+		Timeout:   timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return errors.New("HTTP redirects are disabled for security")
+		},
+	}
+}
