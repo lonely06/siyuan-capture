@@ -1,0 +1,33 @@
+# macOS & IDE
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.bak
+*.tmp
+*.log
+
+# Local planning, research docs & PoC scripts (not pushed to remote)
+PROMPT.md
+docs/research/
+poc/
+
+# Local AI agent tool directories
+.claude/
+.cursor/
+.gemini/
+
+# Runtime data & secrets
+.env
+data/
+*.db
+*.db-wal
+*.db-shm
+*.lock
+*.tar.gz
+
+# Build outputs
+/siyuan-capture
+/bin/
+/dist/
+coverage.out
