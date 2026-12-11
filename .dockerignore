@@ -1,0 +1,12 @@
+.git
+.DS_Store
+PROMPT.md
+data/
+docs/
+poc/
+*.db
+*.db-wal
+*.db-shm
+*.lock
+*.tar.gz
+.env

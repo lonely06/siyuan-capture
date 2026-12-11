@@ -1,0 +1,47 @@
+services:
+  siyuan-capture:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: siyuan-capture:0.1.0
+    container_name: siyuan-capture
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    ports:
+      # 默认仅绑定本机；飞牛 NAS / 局域网 / WireGuard 访问请显式改为指定内网 IP，如 "192.168.1.10:8090:8090"
+      - "127.0.0.1:8090:8090"
+    environment:
+      - TZ=Asia/Shanghai
+      - SIYUAN_CAPTURE_BIND_ADDR=0.0.0.0:8090
+      - SIYUAN_CAPTURE_DATA_DIR=/data
+      - SIYUAN_CAPTURE_LOG_LEVEL=info
+      # 可选：静态注入思源地址、API Token 或外部 AES-256-GCM 主密钥（亦可改用 *_FILE 挂载 Docker Secrets）
+      # - SIYUAN_CAPTURE_SIYUAN_URL=http://siyuan:6806
+      # - SIYUAN_CAPTURE_SIYUAN_TOKEN=
+      # - SIYUAN_CAPTURE_MASTER_KEY=
+    volumes:
+      # 飞牛 NAS (fnOS) 请映射至存储空间，如 /vol1/1000/docker/siyuan-capture/data:/data，避免占用系统盘
+      - ./data:/data
+    stop_grace_period: 15s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 128M
+        reservations:
+          cpus: "0.05"
+          memory: 32M
+    healthcheck:
+      # 仅检查进程自身与本地 SQLite，不因外部微信/思源短暂离线触发容器重启风暴
+      test: ["CMD", "/app/siyuan-capture", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
