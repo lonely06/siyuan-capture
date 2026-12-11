@@ -1,0 +1,657 @@
+package web
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/lonely06/siyuan-capture/internal/channels/wechat"
+	"github.com/lonely06/siyuan-capture/internal/config"
+	"github.com/lonely06/siyuan-capture/internal/core"
+	"github.com/lonely06/siyuan-capture/internal/security"
+	"github.com/lonely06/siyuan-capture/internal/siyuan"
+	"github.com/lonely06/siyuan-capture/internal/storage"
+)
+
+type baseViewData struct {
+	PageTitle          string
+	ActiveNav          string
+	AppVersion         string
+	CSRFToken          string
+	MustChangePassword bool
+	WeChatAuthExpired  bool
+	FlashOK            string
+	FlashErr           string
+	Runtime            config.RuntimeSettings
+	Stats              storage.DashboardStats
+	WeChatState        wechat.MonitorState
+}
+
+func (s *Server) buildBaseData(r *http.Request, sess *storage.Session, title, nav string) baseViewData {
+	ctx := r.Context()
+	rt, _ := s.store.LoadRuntimeSettings(ctx, s.cfg)
+	stats, _ := s.store.GetStats(ctx, rt.Timezone)
+	admin, _ := s.store.GetAdminUser(ctx)
+	wxState := wechat.MonitorState{Status: "unbound"}
+	if s.wxMonitor != nil {
+		wxState = s.wxMonitor.State()
+	}
+	mustChange := admin != nil && admin.MustChangePassword
+	return baseViewData{
+		PageTitle:          title,
+		ActiveNav:          nav,
+		AppVersion:         config.AppVersion,
+		CSRFToken:          sess.CSRFToken,
+		MustChangePassword: mustChange,
+		WeChatAuthExpired:  wxState.Status == "auth_expired",
+		FlashOK:            r.URL.Query().Get("ok"),
+		FlashErr:           r.URL.Query().Get("err"),
+		Runtime:            rt,
+		Stats:              stats,
+		WeChatState:        wxState,
+	}
+}
+
+// --- Auth Handlers ---
+
+func (s *Server) handleLoginGet(w http.ResponseWriter, r *http.Request) {
+	if s.currentSession(r) != nil {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	var buf bytes.Buffer
+	_ = s.loginTmpl.Execute(&buf, map[string]any{"Error": r.URL.Query().Get("err")})
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = buf.WriteTo(w)
+}
+
+func (s *Server) handleLoginPost(w http.ResponseWriter, r *http.Request) {
+	ip := clientIP(r)
+	if !s.limiter.Allow(ip) {
+		_ = s.store.AddAuditEvent(r.Context(), "admin_login_rate_limited", "web", security.ShortHash(ip), "too many failed attempts")
+		w.WriteHeader(http.StatusTooManyRequests)
+		var buf bytes.Buffer
+		_ = s.loginTmpl.Execute(&buf, map[string]any{"Error": "登录失败次数过多，请 5 分钟后再试"})
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = buf.WriteTo(w)
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "Bad Request", http.StatusBadRequest)
+		return
+	}
+	username := strings.TrimSpace(r.FormValue("username"))
+	password := r.FormValue("password")
+
+	admin, err := s.store.GetAdminUser(r.Context())
+	if err != nil || username != admin.Username {
+		s.limiter.RecordFailure(ip)
+		_ = s.store.AddAuditEvent(r.Context(), "admin_login_failed", "web", security.ShortHash(ip), "invalid username")
+		w.WriteHeader(http.StatusUnauthorized)
+		var buf bytes.Buffer
+		_ = s.loginTmpl.Execute(&buf, map[string]any{"Error": "账号或密码不正确"})
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = buf.WriteTo(w)
+		return
+	}
+
+	ok, vErr := security.VerifyPassword(password, admin.PasswordHash)
+	if vErr != nil || !ok {
+		s.limiter.RecordFailure(ip)
+		_ = s.store.AddAuditEvent(r.Context(), "admin_login_failed", "web", security.ShortHash(ip), "invalid password")
+		w.WriteHeader(http.StatusUnauthorized)
+		var buf bytes.Buffer
+		_ = s.loginTmpl.Execute(&buf, map[string]any{"Error": "账号或密码不正确"})
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = buf.WriteTo(w)
+		return
+	}
+
+	s.limiter.ResetIP(ip)
+	sess, err := s.store.CreateSession(r.Context(), sessionTTL)
+	if err != nil {
+		http.Error(w, "session error", http.StatusInternalServerError)
+		return
+	}
+	_ = s.store.AddAuditEvent(r.Context(), "admin_login_success", "web", security.ShortHash(ip), "session established")
+
+	http.SetCookie(w, &http.Cookie{
+		Name:     s.cookieName(r),
+		Value:    sess.ID,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   s.useSecureCookie(r),
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   int(sessionTTL.Seconds()),
+	})
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func (s *Server) handleLogoutPost(w http.ResponseWriter, r *http.Request, sess *storage.Session) {
+	_ = s.store.DeleteSession(r.Context(), sess.ID)
+	for _, name := range []string{cookieNameHost, cookieNamePlain} {
+		http.SetCookie(w, &http.Cookie{
+			Name:     name,
+			Value:    "",
+			Path:     "/",
+			HttpOnly: true,
+			SameSite: http.SameSiteStrictMode,
+			MaxAge:   -1,
+		})
+	}
+	http.Redirect(w, r, "/login", http.StatusSeeOther)
+}
+
+// --- 1. Dashboard & Quick Capture ---
+
+func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, sess *storage.Session) {
+	base := s.buildBaseData(r, sess, "概览与快记", "dashboard")
+	syOK, syVer, syDetail := s.worker.CheckSiYuanLive(r.Context())
+	recent, _ := s.store.ListMessages(r.Context(), "all", "all", 8)
+
+	s.renderPage(w, "dashboard", struct {
+		baseViewData
+		SiYuanOK       bool
+		SiYuanVersion  string
+		SiYuanDetail   string
+		RecentMessages []storage.Message
+	}{
+		baseViewData:   base,
+		SiYuanOK:       syOK,
+		SiYuanVersion:  syVer,
+		SiYuanDetail:   syDetail,
+		RecentMessages: recent,
+	})
+}
+
+func (s *Server) handleQuickCapture(w http.ResponseWriter, r *http.Request, sess *storage.Session) {
+	ctx := r.Context()
+	rt, _ := s.store.LoadRuntimeSettings(ctx, s.cfg)
+	rawText := strings.TrimSpace(r.FormValue("text"))
+	routeChoice := strings.TrimSpace(r.FormValue("route"))
+
+	var attachments []storage.Attachment
+	if r.MultipartForm != nil {
+		if files := r.MultipartForm.File["file"]; len(files) > 0 && files[0].Size > 0 {
+			fh := files[0]
+			f, err := fh.Open()
+			if err != nil {
+				redirectWithFlash(w, r, "/", "", "读取上传附件失败: "+err.Error())
+				return
+			}
+			maxBytes := rt.MaxFileBytes
+			if maxBytes <= 0 {
+				maxBytes = 25 << 20
+			}
+			data, readErr := io.ReadAll(io.LimitReader(f, maxBytes+1))
+			_ = f.Close()
+			if readErr != nil || int64(len(data)) > maxBytes {
+				redirectWithFlash(w, r, "/", "", "上传附件读取失败或超过单文件大小上限")
+				return
+			}
+			kind := classifyUploadKind(fh.Filename)
+			staged, stErr := s.stager.StageFromBytes(kind, fh.Filename, data, maxBytes)
+			if stErr != nil {
+				redirectWithFlash(w, r, "/", "", "暂存附件失败: "+stErr.Error())
+				return
+			}
+			attachments = append(attachments, storage.Attachment{
+				Kind:            kind,
+				OriginalName:    staged.OriginalName,
+				StoredFilename:  staged.StoredFilename,
+				MimeType:        staged.MimeType,
+				SizeBytes:       staged.SizeBytes,
+				SHA256:          staged.SHA256,
+				TranscodeStatus: staged.TranscodeStatus,
+			})
+		}
+	}
+
+	if rawText == "" && len(attachments) == 0 {
+		redirectWithFlash(w, r, "/", "", "请输入文本或选择一个附件后再提交")
+		return
+	}
+
+	routeAlias, cmd, title, cleanText := core.RouteText(rawText, len(attachments) > 0, rt.LongTextThreshold)
+	if routeChoice != "" && routeChoice != "auto" {
+		routeAlias = routeChoice
+	}
+
+	extID, _ := security.NewUUID()
+	msgType := "text"
+	if len(attachments) > 0 && cleanText == "" {
+		msgType = attachments[0].Kind
+	} else if len(attachments) > 0 {
+		msgType = "mixed"
+	} else if routeAlias == core.RouteBookmarks {
+		msgType = "link"
+	}
+
+	_, err := s.store.EnqueueSingleMessage(ctx, storage.Message{
+		Channel:       "web",
+		AccountID:     "admin",
+		ExternalMsgID: extID,
+		SenderID:      "admin",
+		MsgType:       msgType,
+		RouteAlias:    routeAlias,
+		Command:       cmd,
+		Title:         title,
+		ContentText:   cleanText,
+		PayloadSHA256: security.SHA256Hex(cleanText + "|" + extID),
+		Status:        storage.StatusPending,
+		ReplyStatus:   storage.ReplySkipped,
+		CreatedAt:     time.Now().UTC(),
+	}, attachments)
+	if err != nil {
+		redirectWithFlash(w, r, "/", "", "入队失败: "+err.Error())
+		return
+	}
+	s.worker.Wake()
+	redirectWithFlash(w, r, "/", "已加入本地持久化队列，正在归档至思源笔记！", "")
+}
+
+// --- 2. Channels (WeChat ClawBot QR + PIN + Whitelist) ---
+
+func (s *Server) handleChannels(w http.ResponseWriter, r *http.Request, sess *storage.Session) {
+	base := s.buildBaseData(r, sess, "渠道管理", "channels")
+	acc, _ := s.store.GetActiveWeChatAccount(r.Context())
+	snap := wechat.BindingSnapshot{State: wechat.BindStateIdle, StatusText: "未启动扫码绑定"}
+	if s.wxBinder != nil {
+		snap = s.wxBinder.Snapshot()
+	}
+	allowedText := ""
+	if acc != nil {
+		allowedText = strings.Join(acc.AllowedSenders, "\n")
+	}
+
+	s.renderPage(w, "channels", struct {
+		baseViewData
+		WeChatAccount      *storage.WeChatAccount
+		BindSnap           wechat.BindingSnapshot
+		AllowedSendersText string
+	}{
+		baseViewData:       base,
+		WeChatAccount:      acc,
+		BindSnap:           snap,
+		AllowedSendersText: allowedText,
+	})
+}
+
+func (s *Server) handleWeChatQRPanel(w http.ResponseWriter, r *http.Request, sess *storage.Session) {
+	snap := wechat.BindingSnapshot{State: wechat.BindStateIdle}
+	if s.wxBinder != nil {
+		snap = s.wxBinder.Snapshot()
+	}
+	var buf bytes.Buffer
+	_ = s.partials.ExecuteTemplate(&buf, "wechat_qr_panel", map[string]any{
+		"BindSnap":  snap,
+		"CSRFToken": sess.CSRFToken,
+	})
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = buf.WriteTo(w)
+}
+
+func (s *Server) handleWeChatBindStart(w http.ResponseWriter, r *http.Request, sess *storage.Session) {
+	if s.wxBinder == nil {
+		redirectWithFlash(w, r, "/channels", "", "微信绑定模块未初始化")
+		return
+	}
+	if _, err := s.wxBinder.StartBinding(context.Background()); err != nil {
+		redirectWithFlash(w, r, "/channels", "", "获取微信绑定二维码失败: "+security.RedactString(err.Error()))
+		return
+	}
+	redirectWithFlash(w, r, "/channels", "已生成绑定二维码，请使用手机微信扫码确认", "")
+}
+
+func (s *Server) handleWeChatBindPIN(w http.ResponseWriter, r *http.Request, sess *storage.Session) {
+	if s.wxBinder == nil {
+		redirectWithFlash(w, r, "/channels", "", "微信绑定模块未初始化")
+		return
+	}
+	pin := strings.TrimSpace(r.FormValue("verify_code"))
+	if err := s.wxBinder.SubmitVerifyCode(pin); err != nil {
+		redirectWithFlash(w, r, "/channels", "", err.Error())
+		return
+	}
+	redirectWithFlash(w, r, "/channels", "已提交手机 PIN 码，等待微信服务端确认中…", "")
+}
+
+func (s *Server) handleWeChatBindCancel(w http.ResponseWriter, r *http.Request, sess *storage.Session) {
+	if s.wxBinder != nil {
+		s.wxBinder.Cancel()
+	}
+	redirectWithFlash(w, r, "/channels", "已取消扫码绑定流程", "")
+}
+
+func (s *Server) handleWeChatUnbind(w http.ResponseWriter, r *http.Request, sess *storage.Session) {
+	acc, _ := s.store.GetActiveWeChatAccount(r.Context())
+	if s.wxMonitor != nil {
+		s.wxMonitor.Stop()
+	}
+	if acc != nil {
+		_ = s.store.UpdateWeChatAccountStatus(r.Context(), acc.AccountID, "unbound", "")
+		_ = s.store.AddAuditEvent(r.Context(), "wechat_unbound", "wechat", "admin", "unbound bot="+acc.AccountID)
+	}
+	redirectWithFlash(w, r, "/channels", "已解绑微信 ClawBot 并停止长轮询", "")
+}
+
+func (s *Server) handleWeChatWhitelist(w http.ResponseWriter, r *http.Request, sess *storage.Session) {
+	acc, err := s.store.GetActiveWeChatAccount(r.Context())
+	if err != nil || acc == nil {
+		redirectWithFlash(w, r, "/channels", "", "尚未绑定微信账号")
+		return
+	}
+	raw := r.FormValue("allowed_senders")
+	lines := strings.Split(raw, "\n")
+	var senders []string
+	for _, line := range lines {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			senders = append(senders, trimmed)
+		}
+	}
+	if err := s.store.UpdateWeChatWhitelist(r.Context(), acc.AccountID, senders); err != nil {
+		redirectWithFlash(w, r, "/channels", "", "更新白名单失败: "+err.Error())
+		return
+	}
+	_ = s.store.AddAuditEvent(r.Context(), "wechat_whitelist_updated", "wechat", "admin", fmt.Sprintf("count=%d", len(senders)))
+	if len(senders) == 0 {
+		redirectWithFlash(w, r, "/channels", "已保存（白名单为空：按 Fail-Closed 策略将拒绝所有入站消息）", "")
+		return
+	}
+	redirectWithFlash(w, r, "/channels", fmt.Sprintf("已更新微信白名单（共 %d 个允许发送者）", len(senders)), "")
+}
+
+// --- 3. SiYuan & Routing ---
+
+func (s *Server) handleSiYuanPage(w http.ResponseWriter, r *http.Request, sess *storage.Session) {
+	base := s.buildBaseData(r, sess, "思源与路由", "siyuan")
+	var notebooks []siyuan.Notebook
+	if base.Runtime.SiYuanURL != "" {
+		if syClient, err := s.newSiYuan(base.Runtime); err == nil {
+			probeCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+			if nbs, nbErr := syClient.ListNotebooks(probeCtx); nbErr == nil {
+				notebooks = nbs
+			}
+			cancel()
+		}
+	}
+
+	s.renderPage(w, "siyuan", struct {
+		baseViewData
+		Notebooks         []siyuan.Notebook
+		MaskedSiYuanToken string
+		MaxFileMiB        int64
+		MaxVideoMiB       int64
+	}{
+		baseViewData:      base,
+		Notebooks:         notebooks,
+		MaskedSiYuanToken: security.MaskSecret(base.Runtime.SiYuanToken),
+		MaxFileMiB:        maxInt64(1, base.Runtime.MaxFileBytes/(1<<20)),
+		MaxVideoMiB:       maxInt64(1, base.Runtime.MaxVideoBytes/(1<<20)),
+	})
+}
+
+func (s *Server) handleSiYuanSave(w http.ResponseWriter, r *http.Request, sess *storage.Session) {
+	ctx := r.Context()
+	rt, err := s.store.LoadRuntimeSettings(ctx, s.cfg)
+	if err != nil {
+		redirectWithFlash(w, r, "/siyuan", "", "加载配置失败: "+err.Error())
+		return
+	}
+
+	rt.SiYuanURL = strings.TrimRight(strings.TrimSpace(r.FormValue("siyuan_url")), "/")
+	newTok := strings.TrimSpace(r.FormValue("siyuan_token"))
+	updateToken := false
+	if newTok != "" && !rt.SiYuanTokenFromEnv {
+		rt.SiYuanToken = newTok
+		updateToken = true
+	}
+
+	rt.NotebookID = strings.TrimSpace(r.FormValue("notebook_id"))
+	if tz := strings.TrimSpace(r.FormValue("timezone")); tz != "" {
+		if _, tzErr := time.LoadLocation(tz); tzErr != nil {
+			redirectWithFlash(w, r, "/siyuan", "", "无效时区: "+tz)
+			return
+		}
+		rt.Timezone = tz
+	}
+	if v := strings.TrimSpace(r.FormValue("inbox_root")); v != "" {
+		rt.InboxRoot = v
+	}
+	if v := strings.TrimSpace(r.FormValue("daily_subpath")); v != "" {
+		rt.DailySubPath = v
+	}
+	if v := strings.TrimSpace(r.FormValue("bookmarks_subpath")); v != "" {
+		rt.BookmarksSubPath = v
+	}
+	if v := strings.TrimSpace(r.FormValue("todos_subpath")); v != "" {
+		rt.TodosSubPath = v
+	}
+	if v := strings.TrimSpace(r.FormValue("attachments_subpath")); v != "" {
+		rt.AttachmentsSubPath = v
+	}
+	if v := strings.TrimSpace(r.FormValue("articles_subpath")); v != "" {
+		rt.ArticlesSubPath = v
+	}
+	if n, err := strconv.Atoi(strings.TrimSpace(r.FormValue("long_text_threshold"))); err == nil && n >= 100 && n <= 20000 {
+		rt.LongTextThreshold = n
+	}
+	if mb, err := strconv.ParseInt(strings.TrimSpace(r.FormValue("max_file_mb")), 10, 64); err == nil && mb >= 1 && mb <= 100 {
+		rt.MaxFileBytes = mb << 20
+	}
+	if mb, err := strconv.ParseInt(strings.TrimSpace(r.FormValue("max_video_mb")), 10, 64); err == nil && mb >= 1 && mb <= 200 {
+		rt.MaxVideoBytes = mb << 20
+	}
+	rt.AutoCreateDocs = r.FormValue("auto_create_docs") == "1"
+	rt.RouteMediaToDaily = r.FormValue("route_media_to_daily") == "1"
+
+	// Resolve notebook friendly name if connected
+	if rt.SiYuanURL != "" && rt.NotebookID != "" {
+		if syClient, cErr := s.newSiYuan(rt); cErr == nil {
+			if nbs, nbErr := syClient.ListNotebooks(ctx); nbErr == nil {
+				for _, nb := range nbs {
+					if nb.ID == rt.NotebookID {
+						rt.NotebookName = nb.Name
+						break
+					}
+				}
+			}
+		}
+	}
+
+	if err := s.store.SaveRuntimeSettings(ctx, rt, updateToken, rt.SiYuanTokenFromEnv); err != nil {
+		redirectWithFlash(w, r, "/siyuan", "", "保存配置失败: "+err.Error())
+		return
+	}
+	_ = s.store.AddAuditEvent(ctx, "siyuan_settings_updated", "siyuan", "admin",
+		fmt.Sprintf("url=%s notebook=%s token_updated=%v", rt.SiYuanURL, rt.NotebookID, updateToken))
+	s.worker.Wake()
+	redirectWithFlash(w, r, "/siyuan", "思源连接与路由规则已保存", "")
+}
+
+func (s *Server) handleSiYuanTest(w http.ResponseWriter, r *http.Request, sess *storage.Session) {
+	ctx := r.Context()
+	rt, err := s.store.LoadRuntimeSettings(ctx, s.cfg)
+	if err != nil || rt.SiYuanURL == "" {
+		redirectWithFlash(w, r, "/siyuan", "", "请先填写并保存思源服务地址与 API Token")
+		return
+	}
+	syClient, err := s.newSiYuan(rt)
+	if err != nil {
+		redirectWithFlash(w, r, "/siyuan", "", "初始化客户端失败: "+err.Error())
+		return
+	}
+	ver, err := syClient.Version(ctx)
+	if err != nil {
+		redirectWithFlash(w, r, "/siyuan", "", "连接思源失败: "+security.RedactString(err.Error()))
+		return
+	}
+	bp, err := syClient.BootProgress(ctx)
+	if err != nil {
+		redirectWithFlash(w, r, "/siyuan", "", "读取思源启动进度失败: "+security.RedactString(err.Error()))
+		return
+	}
+	nbs, err := syClient.ListNotebooks(ctx)
+	if err != nil {
+		redirectWithFlash(w, r, "/siyuan", "", "拉取笔记本列表失败（请确认 API Token 正确）: "+security.RedactString(err.Error()))
+		return
+	}
+	redirectWithFlash(w, r, "/siyuan",
+		fmt.Sprintf("思源连接成功！版本 v%s，启动进度 %d%%，发现 %d 个笔记本（请在上方下拉框选择目标笔记本并保存）", ver, bp.Progress, len(nbs)),
+		"")
+}
+
+func (s *Server) handleSiYuanInitInbox(w http.ResponseWriter, r *http.Request, sess *storage.Session) {
+	if err := s.worker.InitializeInboxStructure(r.Context()); err != nil {
+		redirectWithFlash(w, r, "/siyuan", "", "初始化收集箱目录失败: "+security.RedactString(err.Error()))
+		return
+	}
+	redirectWithFlash(w, r, "/siyuan", "已在目标笔记本中初始化默认收集箱目录结构！", "")
+}
+
+// --- 4. Queue, Reconciliation, Audit, Backup & Password ---
+
+func (s *Server) handleQueuePage(w http.ResponseWriter, r *http.Request, sess *storage.Session) {
+	base := s.buildBaseData(r, sess, "队列与维护", "queue")
+	statusFilter := strings.TrimSpace(r.URL.Query().Get("status"))
+	if statusFilter == "" {
+		statusFilter = "all"
+	}
+	msgs, _ := s.store.ListMessages(r.Context(), statusFilter, "all", 100)
+	audits, _ := s.store.ListAuditEvents(r.Context(), 30)
+	usageBytes, _ := s.stager.CurrentUsageBytes()
+
+	s.renderPage(w, "queue", struct {
+		baseViewData
+		StatusFilter   string
+		Messages       []storage.Message
+		AuditEvents    []storage.AuditEvent
+		HasMasterKey   bool
+		StagingUsageMB string
+	}{
+		baseViewData:   base,
+		StatusFilter:   statusFilter,
+		Messages:       msgs,
+		AuditEvents:    audits,
+		HasMasterKey:   s.store.HasMasterKey(),
+		StagingUsageMB: fmt.Sprintf("%.2f", float64(usageBytes)/(1024*1024)),
+	})
+}
+
+func (s *Server) handleQueueRetry(w http.ResponseWriter, r *http.Request, sess *storage.Session) {
+	id := r.PathValue("id")
+	if err := s.store.ManualRetryMessage(r.Context(), id, false); err != nil {
+		redirectWithFlash(w, r, "/queue", "", "重试失败: "+err.Error())
+		return
+	}
+	_ = s.store.AddAuditEvent(r.Context(), "message_manual_retry", "queue", "admin", "msg_id="+id)
+	s.worker.Wake()
+	redirectWithFlash(w, r, "/queue", "已将任务重新加入投递队列", "")
+}
+
+func (s *Server) handleQueueReconcile(w http.ResponseWriter, r *http.Request, sess *storage.Session) {
+	id := r.PathValue("id")
+	summary, err := s.worker.ReconcileMessageNow(r.Context(), id)
+	if err != nil {
+		redirectWithFlash(w, r, "/queue?status=uncertain", "", err.Error())
+		return
+	}
+	_ = s.store.AddAuditEvent(r.Context(), "message_reconciled", "queue", "admin", "msg_id="+id)
+	redirectWithFlash(w, r, "/queue", summary, "")
+}
+
+func (s *Server) handleQueueConfirm(w http.ResponseWriter, r *http.Request, sess *storage.Session) {
+	id := r.PathValue("id")
+	if err := s.store.MarkCompleted(r.Context(), id, "", "", "", "✅ 已归档至思源笔记（管理员核对确认）"); err != nil {
+		redirectWithFlash(w, r, "/queue?status=uncertain", "", "操作失败: "+err.Error())
+		return
+	}
+	_ = s.store.AddAuditEvent(r.Context(), "uncertain_marked_completed", "queue", "admin", "msg_id="+id)
+	s.worker.Wake()
+	redirectWithFlash(w, r, "/queue", "已人工确认该记录落盘，状态更新为已完成", "")
+}
+
+func (s *Server) handleQueueAbandon(w http.ResponseWriter, r *http.Request, sess *storage.Session) {
+	id := r.PathValue("id")
+	if err := s.store.MarkFailed(r.Context(), id, "管理员人工标记放弃", ""); err != nil {
+		redirectWithFlash(w, r, "/queue?status=uncertain", "", "操作失败: "+err.Error())
+		return
+	}
+	_ = s.store.AddAuditEvent(r.Context(), "uncertain_abandoned", "queue", "admin", "msg_id="+id)
+	redirectWithFlash(w, r, "/queue", "已将该待核对任务标记为失败（保留本地数据）", "")
+}
+
+func (s *Server) handleSystemBackup(w http.ResponseWriter, r *http.Request, sess *storage.Session) {
+	path, err := s.store.CreateConsistentBackup(r.Context(), s.cfg.StagingDir(), s.cfg.BackupsDir(), 10)
+	if err != nil {
+		redirectWithFlash(w, r, "/queue#security", "", "生成一致性备份失败: "+err.Error())
+		return
+	}
+	_ = s.store.AddAuditEvent(r.Context(), "backup_created", "system", "admin", "file="+filepath.Base(path))
+	redirectWithFlash(w, r, "/queue#security", "已生成 VACUUM INTO 一致性备份快照："+filepath.Base(path), "")
+}
+
+func (s *Server) handleSystemPassword(w http.ResponseWriter, r *http.Request, sess *storage.Session) {
+	cur := r.FormValue("current_password")
+	next := r.FormValue("new_password")
+	confirm := r.FormValue("confirm_password")
+	if next != confirm {
+		redirectWithFlash(w, r, "/queue#security", "", "两次输入的新密码不一致")
+		return
+	}
+	if len(next) < 8 {
+		redirectWithFlash(w, r, "/queue#security", "", "新密码长度至少为 8 位")
+		return
+	}
+	admin, err := s.store.GetAdminUser(r.Context())
+	if err != nil {
+		redirectWithFlash(w, r, "/queue#security", "", "读取管理员信息失败")
+		return
+	}
+	ok, err := security.VerifyPassword(cur, admin.PasswordHash)
+	if err != nil || !ok {
+		redirectWithFlash(w, r, "/queue#security", "", "当前密码不正确")
+		return
+	}
+	newHash, err := security.HashPassword(next)
+	if err != nil {
+		redirectWithFlash(w, r, "/queue#security", "", "密码哈希失败: "+err.Error())
+		return
+	}
+	if err := s.store.UpdateAdminPassword(r.Context(), newHash); err != nil {
+		redirectWithFlash(w, r, "/queue#security", "", "更新密码失败: "+err.Error())
+		return
+	}
+	_ = s.store.DeleteOtherSessions(r.Context(), sess.ID)
+	_ = s.store.AddAuditEvent(r.Context(), "admin_password_changed", "web", "admin", "other sessions revoked")
+	redirectWithFlash(w, r, "/queue#security", "管理员密码已更新，其他历史会话已自动注销", "")
+}
+
+func classifyUploadKind(filename string) string {
+	ext := strings.ToLower(filepath.Ext(filename))
+	switch ext {
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp":
+		return storage.MediaImage
+	case ".mp4", ".mov", ".webm":
+		return storage.MediaVideo
+	case ".wav", ".mp3", ".ogg", ".m4a", ".silk":
+		return storage.MediaVoice
+	default:
+		return storage.MediaFile
+	}
+}
+
+func maxInt64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
+}
