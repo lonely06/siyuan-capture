@@ -170,7 +170,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 			_ = tx.Rollback()
 			return fmt.Errorf("apply migration %d (%s): %w", m.version, m.name, err)
 		}
-		now := time.Now().UTC().Format(time.RFC3339Nano)
+		now := formatTime(time.Now())
 		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)`, m.version, m.name, now); err != nil {
 			_ = tx.Rollback()
 			return fmt.Errorf("record migration %d: %w", m.version, err)

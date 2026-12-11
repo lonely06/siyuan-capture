@@ -120,18 +120,28 @@ func ValidateWeChatURL(rawURL string) (*url.URL, error) {
 }
 
 // ValidateRedirectHost validates a WeChat scaned_but_redirect host before switching endpoints.
+// Rejects non-HTTPS schemes, non-443 ports, paths/queries/userinfo, IP literals, and non-*.weixin.qq.com hosts.
 func ValidateRedirectHost(redirectHost string) (string, error) {
-	h := strings.TrimSpace(redirectHost)
-	h = strings.TrimPrefix(h, "https://")
-	h = strings.TrimPrefix(h, "http://")
-	h = strings.TrimRight(h, "/")
-	if strings.ContainsAny(h, "/?#@") {
-		return "", fmt.Errorf("invalid redirect host %q", redirectHost)
+	raw := strings.TrimSpace(redirectHost)
+	if raw == "" {
+		return "", fmt.Errorf("empty redirect host")
 	}
-	if !IsAllowedHost(h, WeChatAllowedExactHosts, WeChatAllowedHostSuffixes) {
-		return "", fmt.Errorf("redirect host %q is not in *.weixin.qq.com allowlist", redirectHost)
+	lower := strings.ToLower(raw)
+	if strings.HasPrefix(lower, "http://") {
+		return "", fmt.Errorf("blocked non-HTTPS redirect host %q", redirectHost)
 	}
-	return "https://" + h, nil
+	candidate := raw
+	if !strings.Contains(candidate, "://") {
+		candidate = "https://" + candidate
+	}
+	u, err := ValidateWeChatURL(candidate)
+	if err != nil {
+		return "", fmt.Errorf("invalid redirect host %q: %w", redirectHost, err)
+	}
+	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("redirect host %q must not contain path, query, or fragment", redirectHost)
+	}
+	return "https://" + strings.ToLower(u.Hostname()), nil
 }
 
 // SafeDialContext resolves hostnames via DNS, rejects any private/loopback/link-local IP,

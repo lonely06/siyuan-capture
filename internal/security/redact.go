@@ -2,6 +2,7 @@ package security
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"regexp"
 	"strings"
@@ -99,20 +100,29 @@ func redactAttr(a slog.Attr) slog.Attr {
 		strings.Contains(keyLower, "secret") || strings.Contains(keyLower, "password") {
 		return slog.String(a.Key, "[REDACTED]")
 	}
-	switch a.Value.Kind() {
+	// Resolve slog.LogValuer before inspecting kind so lazy/custom values cannot bypass redaction.
+	val := a.Value.Resolve()
+	switch val.Kind() {
 	case slog.KindString:
-		return slog.String(a.Key, RedactString(a.Value.String()))
+		return slog.String(a.Key, RedactString(val.String()))
 	case slog.KindGroup:
-		group := a.Value.Group()
+		group := val.Group()
 		cleaned := make([]slog.Attr, len(group))
 		for i, ga := range group {
 			cleaned[i] = redactAttr(ga)
 		}
 		return slog.Attr{Key: a.Key, Value: slog.GroupValue(cleaned...)}
 	case slog.KindAny:
-		if err, ok := a.Value.Any().(error); ok && err != nil {
-			return slog.String(a.Key, RedactString(err.Error()))
+		switch v := val.Any().(type) {
+		case error:
+			if v != nil {
+				return slog.String(a.Key, RedactString(v.Error()))
+			}
+		case fmt.Stringer:
+			if v != nil {
+				return slog.String(a.Key, RedactString(v.String()))
+			}
 		}
 	}
-	return a
+	return slog.Attr{Key: a.Key, Value: val}
 }

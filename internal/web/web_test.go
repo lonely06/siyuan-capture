@@ -2,6 +2,9 @@ package web
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -10,10 +13,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/lonely06/siyuan-capture/internal/channels/wechat"
 	"github.com/lonely06/siyuan-capture/internal/config"
 	"github.com/lonely06/siyuan-capture/internal/core"
 	"github.com/lonely06/siyuan-capture/internal/media"
 	"github.com/lonely06/siyuan-capture/internal/storage"
+	webassets "github.com/lonely06/siyuan-capture/web"
 )
 
 func TestWebSecurityAuthCSRFOneWayTokenAndHealth(t *testing.T) {
@@ -71,12 +76,33 @@ func TestWebSecurityAuthCSRFOneWayTokenAndHealth(t *testing.T) {
 		t.Fatalf("missing or unexpected security headers: %v", rec.Header())
 	}
 
-	// 2. Embedded silk.wasm must NOT be exposed publicly via /static/silk.wasm
-	req = httptest.NewRequest(http.MethodGet, "/static/silk.wasm", nil)
+	// 2. Embedded silk.wasm and /static/ directory listing must return 404; htmx.min.js matches pinned SHA-256
+	for _, blocked := range []string{"/static/silk.wasm", "/static/"} {
+		req = httptest.NewRequest(http.MethodGet, blocked, nil)
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("%s should return 404, got %d", blocked, rec.Code)
+		}
+	}
+	htmxBytes, err := fs.ReadFile(webassets.StaticFS, "static/htmx.min.js")
+	if err != nil {
+		t.Fatalf("read embedded htmx.min.js: %v", err)
+	}
+	htmxSum := sha256.Sum256(htmxBytes)
+	if hex.EncodeToString(htmxSum[:]) != webassets.HtmxMinJSSHA256 {
+		t.Fatalf("embedded htmx.min.js SHA-256 mismatch")
+	}
+
+	// 2b. Failed login 401 MUST set Content-Type: text/html before WriteHeader (for nosniff compatibility)
+	badLoginForm := url.Values{"username": {"admin"}, "password": {"wrong-password-123"}}
+	req = httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(badLoginForm.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.RemoteAddr = "127.0.0.1:12346"
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusNotFound {
-		t.Fatalf("silk.wasm should return 404 on /static, got %d", rec.Code)
+	if rec.Code != http.StatusUnauthorized || !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/html") {
+		t.Fatalf("failed login should return 401 text/html, got code=%d ct=%q", rec.Code, rec.Header().Get("Content-Type"))
 	}
 
 	// 3. Unauthenticated GET / redirects to /login
@@ -216,5 +242,40 @@ func TestWebSecurityAuthCSRFOneWayTokenAndHealth(t *testing.T) {
 	matches, _ := filepath.Glob(filepath.Join(cfg.BackupsDir(), "siyuan-capture-backup-*.tar.gz"))
 	if len(matches) != 1 {
 		t.Fatalf("expected 1 backup archive, found %v", matches)
+	}
+
+	// 10. PIN entry state must pause 2s HTMX outerHTML polling so user input is never wiped
+	var pinBuf strings.Builder
+	if err := srv.partials.ExecuteTemplate(&pinBuf, "wechat_qr_panel", map[string]any{
+		"BindSnap": wechat.BindingSnapshot{
+			State:    wechat.BindStateNeedPIN,
+			Active:   true,
+			NeedsPIN: true,
+		},
+		"CSRFToken": csrfToken,
+	}); err != nil {
+		t.Fatalf("render wechat_qr_panel need_pin: %v", err)
+	}
+	if strings.Contains(pinBuf.String(), `hx-trigger="every 2s"`) {
+		t.Fatalf("QR partial MUST pause 2s polling while NeedsPIN=true to preserve PIN input: %s", pinBuf.String())
+	}
+
+	// 11. Logout MUST include Secure=true when clearing __Host-syc_session per RFC 6265bis
+	req = httptest.NewRequest(http.MethodPost, "/logout", strings.NewReader(url.Values{"csrf_token": {csrfToken}}.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(sessCookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("logout failed: code=%d", rec.Code)
+	}
+	var hostCookieClearedSecure bool
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == cookieNameHost && c.MaxAge < 0 && c.Secure {
+			hostCookieClearedSecure = true
+		}
+	}
+	if !hostCookieClearedSecure {
+		t.Fatalf("expected %s logout cookie to have MaxAge<0 and Secure=true, got %+v", cookieNameHost, rec.Result().Cookies())
 	}
 }

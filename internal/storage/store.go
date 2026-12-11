@@ -21,10 +21,17 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// sqlTimeFormat uses fixed-width 9-digit UTC nanoseconds so SQLite lexicographical TEXT comparisons
+// (<=, >=, ORDER BY) are always strictly chronological without variable-length RFC3339Nano inversion.
+const sqlTimeFormat = "2006-01-02T15:04:05.000000000Z"
+
+func formatTime(t time.Time) string {
+	return t.UTC().Format(sqlTimeFormat)
+}
+
 // Store manages the single-writer SQLite WAL database for siyuan-capture.
 type Store struct {
 	db      *sql.DB
-	dbPath  string
 	secrets *security.SecretBox
 	writeMu sync.Mutex
 }
@@ -43,7 +50,8 @@ func Open(ctx context.Context, dbPath string, secrets *security.SecretBox) (*Sto
 		return nil, fmt.Errorf("create db parent dir: %w", err)
 	}
 
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)", dbPath)
+	escapedPath := strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23").Replace(dbPath)
+	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)", escapedPath)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
@@ -75,7 +83,6 @@ func Open(ctx context.Context, dbPath string, secrets *security.SecretBox) (*Sto
 
 	return &Store{
 		db:      db,
-		dbPath:  dbPath,
 		secrets: secrets,
 	}, nil
 }
@@ -124,6 +131,9 @@ func (s *Store) EnsureAdminUser(ctx context.Context, envPlain, envHash string) (
 	mustChange := 0
 	switch {
 	case envHash != "":
+		if err := security.ValidatePasswordHash(envHash); err != nil {
+			return "", fmt.Errorf("invalid SIYUAN_CAPTURE_ADMIN_PASSWORD_HASH (in compose.yaml remember to escape $ as $$): %w", err)
+		}
 		hash = envHash
 	case envPlain != "":
 		hash, err = security.HashPassword(envPlain)
@@ -142,7 +152,7 @@ func (s *Store) EnsureAdminUser(ctx context.Context, envPlain, envHash string) (
 		mustChange = 1
 	}
 
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := formatTime(time.Now())
 	_, err = s.db.ExecContext(ctx, `
 INSERT INTO admin_users(id, username, password_hash, must_change_password, updated_at)
 VALUES (1, 'admin', ?, ?, ?)`, hash, mustChange, now)
@@ -172,7 +182,7 @@ FROM admin_users WHERE id = 1`).Scan(&u.Username, &u.PasswordHash, &mustChange, 
 func (s *Store) UpdateAdminPassword(ctx context.Context, newPasswordHash string) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := formatTime(time.Now())
 	_, err := s.db.ExecContext(ctx, `
 UPDATE admin_users SET password_hash = ?, must_change_password = 0, updated_at = ? WHERE id = 1`,
 		newPasswordHash, now)
@@ -198,7 +208,7 @@ func (s *Store) CreateSession(ctx context.Context, ttl time.Duration) (*Session,
 	_, err = s.db.ExecContext(ctx, `
 INSERT INTO sessions(id, csrf_token, created_at, last_seen_at, expires_at)
 VALUES (?, ?, ?, ?, ?)`,
-		sid, csrf, now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano), exp.Format(time.RFC3339Nano))
+		sid, csrf, formatTime(now), formatTime(now), formatTime(exp))
 	if err != nil {
 		return nil, err
 	}
@@ -234,7 +244,7 @@ FROM sessions WHERE id = ?`, id).Scan(&sess.ID, &sess.CSRFToken, &createdStr, &l
 	// Refresh last_seen_at at most once per minute to avoid write churn.
 	if now.Sub(sess.LastSeenAt) > time.Minute {
 		s.writeMu.Lock()
-		_, _ = s.db.ExecContext(ctx, `UPDATE sessions SET last_seen_at = ? WHERE id = ?`, now.Format(time.RFC3339Nano), id)
+		_, _ = s.db.ExecContext(ctx, `UPDATE sessions SET last_seen_at = ? WHERE id = ?`, formatTime(now), id)
 		s.writeMu.Unlock()
 		sess.LastSeenAt = now
 	}
@@ -257,13 +267,27 @@ func (s *Store) DeleteOtherSessions(ctx context.Context, keepID string) error {
 	return err
 }
 
-// PruneExpiredSessions cleans up expired web sessions.
-func (s *Store) PruneExpiredSessions(ctx context.Context) error {
+// PruneExpiredSessions cleans up expired and idle-timed-out web sessions.
+func (s *Store) PruneExpiredSessions(ctx context.Context, idleTimeout time.Duration) (int, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE expires_at < ?`, now)
-	return err
+	now := time.Now().UTC()
+	nowStr := formatTime(now)
+	var (
+		res sql.Result
+		err error
+	)
+	if idleTimeout > 0 {
+		idleCutoff := formatTime(now.Add(-idleTimeout))
+		res, err = s.db.ExecContext(ctx, `DELETE FROM sessions WHERE expires_at <= ? OR last_seen_at <= ?`, nowStr, idleCutoff)
+	} else {
+		res, err = s.db.ExecContext(ctx, `DELETE FROM sessions WHERE expires_at <= ?`, nowStr)
+	}
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
 }
 
 // LoadRuntimeSettings merges defaults, SQLite persisted settings, and env secret overrides.
@@ -367,7 +391,7 @@ func (s *Store) SaveRuntimeSettings(ctx context.Context, rt config.RuntimeSettin
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := formatTime(time.Now())
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -431,7 +455,7 @@ ON CONFLICT(key) DO UPDATE SET
 func (s *Store) AddAuditEvent(ctx context.Context, eventType, channel, actorHash, detail string) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := formatTime(time.Now())
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO audit_events(event_type, channel, actor_hash, detail, created_at)
 VALUES (?, ?, ?, ?, ?)`, eventType, channel, actorHash, security.RedactString(detail), now)
@@ -476,7 +500,11 @@ func (s *Store) CreateConsistentBackup(ctx context.Context, stagingDir, backupDi
 	}
 
 	stamp := time.Now().UTC().Format("20060102-150405")
-	tmpDBPath := filepath.Join(backupDir, fmt.Sprintf(".tmp-snapshot-%s.db", stamp))
+	randSuffix, err := security.NewRandomHex(4)
+	if err != nil {
+		return "", fmt.Errorf("generate backup suffix: %w", err)
+	}
+	tmpDBPath := filepath.Join(backupDir, fmt.Sprintf(".tmp-snapshot-%s-%s.db", stamp, randSuffix))
 	_ = os.Remove(tmpDBPath)
 	defer func() { _ = os.Remove(tmpDBPath) }()
 
@@ -513,7 +541,7 @@ WHERE m.status <> 'completed' AND a.stored_filename <> ''`)
 		return "", funcErr
 	}
 
-	archivePath := filepath.Join(backupDir, fmt.Sprintf("siyuan-capture-backup-%s.tar.gz", stamp))
+	archivePath := filepath.Join(backupDir, fmt.Sprintf("siyuan-capture-backup-%s-%s.tar.gz", stamp, randSuffix))
 	tmpArchive := archivePath + ".tmp"
 	f, err := os.OpenFile(tmpArchive, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
@@ -522,6 +550,12 @@ WHERE m.status <> 'completed' AND a.stored_filename <> ''`)
 
 	gz := gzip.NewWriter(f)
 	tw := tar.NewWriter(gz)
+	abortArchive := func() {
+		_ = tw.Close()
+		_ = gz.Close()
+		_ = f.Close()
+		_ = os.Remove(tmpArchive)
+	}
 
 	addFile := func(diskPath, tarName string) error {
 		info, err := os.Stat(diskPath)
@@ -547,23 +581,20 @@ WHERE m.status <> 'completed' AND a.stored_filename <> ''`)
 	}
 
 	if err := addFile(tmpDBPath, "capture.db"); err != nil {
-		_ = tw.Close()
-		_ = gz.Close()
-		_ = f.Close()
-		_ = os.Remove(tmpArchive)
+		abortArchive()
 		return "", fmt.Errorf("archive capture.db: %w", err)
 	}
 
 	cleanStaging := filepath.Clean(stagingDir)
 	for _, fn := range stagingFiles {
 		base := filepath.Base(fn)
+		if base == "" || base == "." || base == ".." {
+			continue
+		}
 		full := filepath.Join(cleanStaging, base)
 		if _, statErr := os.Stat(full); statErr == nil {
 			if err := addFile(full, filepath.Join("staging", base)); err != nil {
-				_ = tw.Close()
-				_ = gz.Close()
-				_ = f.Close()
-				_ = os.Remove(tmpArchive)
+				abortArchive()
 				return "", fmt.Errorf("archive staging %s: %w", base, err)
 			}
 		}
@@ -615,7 +646,7 @@ func (s *Store) CleanupCompletedStaging(ctx context.Context, stagingDir string, 
 	if retention <= 0 {
 		retention = 24 * time.Hour
 	}
-	cutoff := time.Now().UTC().Add(-retention).Format(time.RFC3339Nano)
+	cutoff := formatTime(time.Now().Add(-retention))
 
 	rows, err := s.db.QueryContext(ctx, `
 SELECT a.stored_filename

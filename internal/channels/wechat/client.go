@@ -26,7 +26,7 @@ var (
 	ErrReplyWindowExpired = errors.New("wechat 24h passive reply window expired (-2)")
 )
 
-// Client is a self-contained WeChat ClawBot / iLink v3.0.0 HTTPS JSON client.
+// Client is a self-contained WeChat ClawBot / iLink v3.0.1 HTTPS JSON client.
 type Client struct {
 	defaultBaseURL string
 	cdnBaseURL     string
@@ -187,6 +187,9 @@ func (c *Client) GetQRCodeStatus(ctx context.Context, baseURL, qrcodeVal, verify
 	var out QRCodeStatusResponse
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, fmt.Errorf("decode get_qrcode_status: %w", err)
+	}
+	if out.Ret != 0 || out.ErrCode != 0 {
+		return nil, fmt.Errorf("get_qrcode_status error: ret=%d errcode=%d errmsg=%s", out.Ret, out.ErrCode, security.RedactString(out.ErrMsg))
 	}
 	return &out, nil
 }

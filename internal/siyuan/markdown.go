@@ -15,7 +15,7 @@ var (
 	nodeIDRegex      = regexp.MustCompile(`^\d{14}-[a-z0-9]{7}$`)
 	dangerousHTMLRe  = regexp.MustCompile(`(?i)<\s*/?\s*(script|iframe|object|embed|style|form|meta|link|base|svg|math)\b`)
 	inlineEventRe    = regexp.MustCompile(`(?i)\bon[a-z]{2,20}\s*=`)
-	dangerousProtoRe = regexp.MustCompile(`(?i)\b(javascript|vbscript|data\s*:\s*text/html|siyuan)\s*:`)
+	dangerousProtoRe = regexp.MustCompile(`(?i)\b(?:(?:javascript|vbscript|siyuan)\s*:|data\s*:\s*text/html)`)
 )
 
 // GenerateNodeID creates a SiYuan-compliant deterministic block/document ID (YYYYMMDDhhmmss-xxxxxxx).
@@ -52,21 +52,23 @@ func SanitizeUserMarkdown(raw string) string {
 
 	inFence := false
 	fenceChar := byte(0)
+	fenceLen := 0
 
 	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
-			ch := trimmed[0]
-			if !inFence {
+		if !inFence {
+			if ch, n, ok := parseFenceOpen(trimmed); ok {
 				inFence = true
 				fenceChar = ch
-			} else if ch == fenceChar {
+				fenceLen = n
+				continue
+			}
+		} else {
+			if isFenceClose(trimmed, fenceChar, fenceLen) {
 				inFence = false
 				fenceChar = 0
+				fenceLen = 0
 			}
-			continue
-		}
-		if inFence {
 			continue
 		}
 
@@ -87,7 +89,48 @@ func SanitizeUserMarkdown(raw string) string {
 		lines[i] = s
 	}
 
+	// Auto-close any unterminated user code fence so trailing controlled Kramdown IAL is never swallowed.
+	if inFence && fenceLen > 0 {
+		lines = append(lines, strings.Repeat(string(fenceChar), fenceLen))
+	}
+
 	return strings.Join(lines, "\n")
+}
+
+// parseFenceOpen matches a CommonMark opening code fence (3+ backticks with no backticks in info string, or 3+ tildes).
+func parseFenceOpen(trimmed string) (byte, int, bool) {
+	if len(trimmed) < 3 {
+		return 0, 0, false
+	}
+	ch := trimmed[0]
+	if ch != '`' && ch != '~' {
+		return 0, 0, false
+	}
+	n := 0
+	for n < len(trimmed) && trimmed[n] == ch {
+		n++
+	}
+	if n < 3 {
+		return 0, 0, false
+	}
+	info := trimmed[n:]
+	// Single-line inline code like ```foo``` contains backticks after the opening ticks and is NOT a fenced block.
+	if ch == '`' && strings.IndexByte(info, '`') != -1 {
+		return 0, 0, false
+	}
+	return ch, n, true
+}
+
+// isFenceClose matches a CommonMark closing code fence of the same char with at least minLen repetitions.
+func isFenceClose(trimmed string, fenceChar byte, minLen int) bool {
+	if len(trimmed) < minLen || trimmed[0] != fenceChar {
+		return false
+	}
+	n := 0
+	for n < len(trimmed) && trimmed[n] == fenceChar {
+		n++
+	}
+	return n >= minLen && strings.TrimSpace(trimmed[n:]) == ""
 }
 
 // BuildInlineIAL constructs a controlled SiYuan Kramdown Inline Attribute List.
@@ -180,14 +223,7 @@ func RenderCaptureBlock(p RenderParams) string {
 		case "image":
 			parts = append(parts, fmt.Sprintf("![%s](%s)", safeName, safePath))
 		case "voice":
-			durLabel := ""
-			if att.DurationMS > 0 {
-				sec := (att.DurationMS + 500) / 1000
-				if sec < 1 {
-					sec = 1
-				}
-				durLabel = fmt.Sprintf(" (%ds)", sec)
-			}
+			durLabel := formatDurationSec(att.DurationMS)
 			var voiceBlock strings.Builder
 			if att.TranscodeStatus == "converted_wav" || att.TranscodeStatus == "passthrough" {
 				fmt.Fprintf(&voiceBlock, `<audio controls="controls" src="%s" data-src="%s"></audio>%s`, safePath, safePath, durLabel)
@@ -200,14 +236,7 @@ func RenderCaptureBlock(p RenderParams) string {
 			}
 			parts = append(parts, voiceBlock.String())
 		case "video":
-			durLabel := ""
-			if att.DurationMS > 0 {
-				sec := (att.DurationMS + 500) / 1000
-				if sec < 1 {
-					sec = 1
-				}
-				durLabel = fmt.Sprintf(" (%ds)", sec)
-			}
+			durLabel := formatDurationSec(att.DurationMS)
 			parts = append(parts, fmt.Sprintf(`<video controls="controls" src="%s" data-src="%s"></video>%s`, safePath, safePath, durLabel))
 		default:
 			parts = append(parts, fmt.Sprintf("[%s](%s)", safeName, safePath))
@@ -230,6 +259,17 @@ func RenderCaptureBlock(p RenderParams) string {
 	collapsed := collapseBlankLines(body)
 	return fmt.Sprintf("**%s** `[%s]` %s\n%s",
 		timeStr, label, collapsed, BuildInlineIAL(p.BlockID, p.CaptureID, p.Channel))
+}
+
+func formatDurationSec(durationMS int) string {
+	if durationMS <= 0 {
+		return ""
+	}
+	sec := (durationMS + 500) / 1000
+	if sec < 1 {
+		sec = 1
+	}
+	return fmt.Sprintf(" (%ds)", sec)
 }
 
 func collapseBlankLines(s string) string {

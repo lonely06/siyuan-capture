@@ -212,7 +212,7 @@ func (c *Client) postJSON(ctx context.Context, path string, payload any) (json.R
 	var env apiEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return nil, fmt.Errorf("siyuan %s returned HTTP %d: %s", path, resp.StatusCode, string(raw))
+			return nil, fmt.Errorf("siyuan %s returned HTTP %d: %s", path, resp.StatusCode, summarizeResponseBody(raw, 512))
 		}
 		return nil, fmt.Errorf("decode siyuan %s envelope: %w", path, err)
 	}
@@ -452,6 +452,7 @@ func (c *Client) EnsureDocPath(ctx context.Context, notebookID string, segments 
 			startIdx := res.NextIndex
 			if startIdx < 0 || startIdx >= len(clean) {
 				startIdx = 0
+				parentID = nil
 			}
 
 			// Carry forward any nameConditions from resolveDocPath for the first missing segment
@@ -511,8 +512,8 @@ func (c *Client) EnsureDocPath(ctx context.Context, notebookID string, segments 
 
 // CreateStandaloneDoc creates a dedicated child document (for long texts / /doc command) under parentSegments.
 // If a sibling with the exact title already exists, appends a short deterministic suffix so it never collides.
-func (c *Client) CreateStandaloneDoc(ctx context.Context, notebookID string, parentSegments []string, title, markdown, prebuiltDocID string) (string, string, error) {
-	parentID, err := c.EnsureDocPath(ctx, notebookID, parentSegments, true)
+func (c *Client) CreateStandaloneDoc(ctx context.Context, notebookID string, parentSegments []string, title, markdown, prebuiltDocID string, allowCreateParent bool) (string, string, error) {
+	parentID, err := c.EnsureDocPath(ctx, notebookID, parentSegments, allowCreateParent)
 	if err != nil {
 		return "", "", err
 	}
@@ -564,15 +565,18 @@ func (c *Client) UploadAsset(ctx context.Context, filePath, uploadName, mimeType
 	if err != nil {
 		return "", fmt.Errorf("open staged asset: %w", err)
 	}
-	defer f.Close()
 
-	// Stream multipart via io.Pipe so large 50 MiB videos don't double-buffer in RAM!
+	// Stream multipart via io.Pipe so large 50 MiB videos don't double-buffer in RAM.
+	// Guarantee writer goroutine exits before closing f to avoid data races and early-response deadlocks.
 	pr, pw := io.Pipe()
 	mw := multipart.NewWriter(pw)
 	contentType := mw.FormDataContentType()
 
 	errCh := make(chan error, 1)
+	var writerWG sync.WaitGroup
+	writerWG.Add(1)
 	go func() {
+		defer writerWG.Done()
 		defer close(errCh)
 		if err := mw.WriteField("assetsDirPath", "/assets/"); err != nil {
 			_ = pw.CloseWithError(err)
@@ -608,9 +612,14 @@ func (c *Client) UploadAsset(ctx context.Context, filePath, uploadName, mimeType
 		_ = pw.Close()
 	}()
 
+	defer func() {
+		_ = pr.Close()
+		writerWG.Wait()
+		_ = f.Close()
+	}()
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/api/asset/upload", pr)
 	if err != nil {
-		_ = pr.Close()
 		return "", err
 	}
 	req.Header.Set("Content-Type", contentType)
@@ -620,15 +629,14 @@ func (c *Client) UploadAsset(ctx context.Context, filePath, uploadName, mimeType
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		_ = pr.Close()
 		return "", fmt.Errorf("upload asset request: %w", err)
 	}
 	defer resp.Body.Close()
 
-	// Drain pipe error channel
-	if pipeErr := <-errCh; pipeErr != nil {
-		return "", fmt.Errorf("stream multipart upload: %w", pipeErr)
-	}
+	// Close read end before waiting on writerWG so an early error response (e.g. 401/413) never deadlocks.
+	_ = pr.Close()
+	writerWG.Wait()
+	pipeErr := <-errCh
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
@@ -636,6 +644,9 @@ func (c *Client) UploadAsset(ctx context.Context, filePath, uploadName, mimeType
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return "", fmt.Errorf("%w (http %d on /api/asset/upload)", ErrAuthFailed, resp.StatusCode)
+	}
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 && pipeErr != nil {
+		return "", fmt.Errorf("stream multipart upload: %w", pipeErr)
 	}
 
 	var env apiEnvelope
@@ -711,14 +722,14 @@ func (c *Client) AppendBlock(ctx context.Context, parentDocID, markdown string) 
 }
 
 // GetBlockAttrs calls /api/attr/getBlockAttrs (public API!) for deterministic block-ID reconciliation.
-// Returns ErrBlockNotFound when SiYuan is online and confirms the block does not exist.
+// Returns ErrBlockNotFound ONLY when SiYuan is online and explicitly confirms the block does not exist.
 func (c *Client) GetBlockAttrs(ctx context.Context, blockID string) (map[string]string, error) {
 	data, err := c.postJSON(ctx, "/api/attr/getBlockAttrs", map[string]any{"id": blockID})
 	if err != nil {
 		var apiErr *APIError
 		if errors.As(err, &apiErr) && apiErr.HTTPStatus >= 200 && apiErr.HTTPStatus < 300 {
 			lower := strings.ToLower(apiErr.Msg)
-			if strings.Contains(lower, "not found") || strings.Contains(lower, "未找到") || strings.Contains(lower, "不存在") || apiErr.Code == -1 {
+			if strings.Contains(lower, "not found") || strings.Contains(lower, "未找到") || strings.Contains(lower, "不存在") {
 				return nil, fmt.Errorf("%w: %s", ErrBlockNotFound, apiErr.Msg)
 			}
 		}
@@ -732,4 +743,12 @@ func (c *Client) GetBlockAttrs(ctx context.Context, blockID string) (map[string]
 		return nil, ErrBlockNotFound
 	}
 	return attrs, nil
+}
+
+func summarizeResponseBody(raw []byte, maxBytes int) string {
+	s := strings.TrimSpace(string(raw))
+	if len(s) <= maxBytes {
+		return s
+	}
+	return s[:maxBytes] + "...(truncated)"
 }

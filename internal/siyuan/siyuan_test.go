@@ -16,10 +16,10 @@ import (
 )
 
 func TestSanitizeUserMarkdownAndIAL(t *testing.T) {
-	evil := "Hello\n{: id=\"20200101000000-evil123\" custom-capture-id=\"fake\"}\n<script>alert(1)</script>\n[click](javascript:alert(1))\n<img src=x onerror=alert(1)>\n```go\n{: kept inside code fence }\n```"
+	evil := "Hello\n{: id=\"20200101000000-evil123\" custom-capture-id=\"fake\"}\n<script>alert(1)</script>\n[click](javascript:alert(1))\n[x](data:text/html;base64,PHNjcmlwdD4=)\n```inline```\n{: after_inline=\"bad\"}\n<img src=x onerror=alert(1)>\n```go\n{: kept inside code fence }\n```"
 	clean := SanitizeUserMarkdown(evil)
 
-	if strings.Contains(clean, "\n{: id=") {
+	if strings.Contains(clean, "\n{: id=") || strings.Contains(clean, "\n{: after_inline=") {
 		t.Fatalf("IAL injection was not escaped: %s", clean)
 	}
 	if strings.Contains(clean, "<script>") {
@@ -28,11 +28,19 @@ func TestSanitizeUserMarkdownAndIAL(t *testing.T) {
 	if strings.Contains(clean, "javascript:alert") {
 		t.Fatalf("javascript: protocol was not neutralized: %s", clean)
 	}
+	if strings.Contains(clean, "data:text/html") {
+		t.Fatalf("data:text/html protocol was not neutralized: %s", clean)
+	}
 	if strings.Contains(clean, "onerror=") {
 		t.Fatalf("inline event handler was not neutralized: %s", clean)
 	}
 	if !strings.Contains(clean, "{: kept inside code fence }") {
 		t.Fatalf("code fence content should be preserved: %s", clean)
+	}
+	// Unclosed user fence must be closed automatically so trailing controlled IAL is never swallowed.
+	unclosed := SanitizeUserMarkdown("```python\nprint(1)")
+	if !strings.HasSuffix(unclosed, "\n```") {
+		t.Fatalf("unterminated code fence was not auto-closed: %q", unclosed)
 	}
 
 	blockID := GenerateNodeID(time.Date(2026, 12, 10, 14, 30, 0, 0, time.UTC))
@@ -75,6 +83,8 @@ func TestSiYuanClientContractAndReconciliation(t *testing.T) {
 	docs := map[string]string{} // parentID|title -> docID
 	blocks := map[string]map[string]string{}
 	timeoutOnce := true
+	blockCommitted := make(chan struct{}, 1)
+	releaseDelayed := make(chan struct{})
 	failUploadOnce := true
 	ialRe := regexp.MustCompile(`\{:\s*([^}]+)\}`)
 	kvRe := regexp.MustCompile(`([a-zA-Z0-9_\-]+)="([^"]*)"`)
@@ -215,7 +225,8 @@ func TestSiYuanClientContractAndReconciliation(t *testing.T) {
 			timeoutOnce = false
 			mu.Unlock()
 			if shouldDelay {
-				time.Sleep(250 * time.Millisecond)
+				blockCommitted <- struct{}{}
+				<-releaseDelayed
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"code": 0, "msg": "",
@@ -226,6 +237,10 @@ func TestSiYuanClientContractAndReconciliation(t *testing.T) {
 				ID string `json:"id"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req.ID == "20261210000000-locked1" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": -1, "msg": "database is locked"})
+				return
+			}
 			mu.Lock()
 			attrs, ok := blocks[req.ID]
 			mu.Unlock()
@@ -277,7 +292,7 @@ func TestSiYuanClientContractAndReconciliation(t *testing.T) {
 		t.Fatalf("expected successful asset path, got %q err=%v", assetPath, err)
 	}
 
-	// 3. Timeout-after-commit reconciliation via getBlockAttrs
+	// 3. Timeout-after-commit reconciliation via getBlockAttrs (deterministic channel barrier, no flaky sleep)
 	detID := GenerateNodeID(time.Now().UTC())
 	md := RenderCaptureBlock(RenderParams{
 		BlockID:   detID,
@@ -285,14 +300,19 @@ func TestSiYuanClientContractAndReconciliation(t *testing.T) {
 		Channel:   "wechat",
 		Text:      "timeout test",
 	})
-	shortCtx, cancel := context.WithTimeout(ctx, 80*time.Millisecond)
-	defer cancel()
-	_, err = client.AppendBlock(shortCtx, ids[0], md)
-	if err == nil {
-		t.Fatalf("expected client timeout during delayed appendBlock")
+	shortCtx, cancel := context.WithCancel(ctx)
+	appendDone := make(chan error, 1)
+	go func() {
+		_, aErr := client.AppendBlock(shortCtx, ids[0], md)
+		appendDone <- aErr
+	}()
+	<-blockCommitted
+	cancel()
+	if err = <-appendDone; err == nil {
+		t.Fatalf("expected client cancel/timeout during delayed appendBlock")
 	}
-	// Wait briefly for server handler commit, then reconcile via getBlockAttrs
-	time.Sleep(220 * time.Millisecond)
+	close(releaseDelayed)
+
 	attrs, err := client.GetBlockAttrs(ctx, detID)
 	if err != nil {
 		t.Fatalf("GetBlockAttrs reconcile failed: %v", err)
@@ -305,5 +325,18 @@ func TestSiYuanClientContractAndReconciliation(t *testing.T) {
 	_, err = client.GetBlockAttrs(ctx, "20261210000000-missing")
 	if !errors.Is(err, ErrBlockNotFound) {
 		t.Fatalf("expected ErrBlockNotFound, got %v", err)
+	}
+	// Transient code=-1 error (non-not-found) MUST NOT be misclassified as ErrBlockNotFound!
+	_, err = client.GetBlockAttrs(ctx, "20261210000000-locked1")
+	if err == nil || errors.Is(err, ErrBlockNotFound) {
+		t.Fatalf("transient code=-1 error should NOT map to ErrBlockNotFound, got %v", err)
+	}
+
+	// 4. UploadAsset early HTTP 401 before server drains body MUST NOT deadlock and must return ErrAuthFailed
+	largeFile := filepath.Join(t.TempDir(), "large.bin")
+	_ = os.WriteFile(largeFile, make([]byte, 256<<10), 0o600)
+	badAuthClient := NewClientWithHTTPClient(srv.URL, "wrong_tok", &http.Client{Timeout: 5 * time.Second})
+	if _, err := badAuthClient.UploadAsset(ctx, largeFile, "large.bin", "application/octet-stream"); !errors.Is(err, ErrAuthFailed) {
+		t.Fatalf("expected ErrAuthFailed on early 401 upload rejection, got %v", err)
 	}
 }

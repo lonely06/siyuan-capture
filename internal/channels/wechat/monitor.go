@@ -133,7 +133,7 @@ func (m *Monitor) StartAccount(parentCtx context.Context, acc storage.WeChatAcco
 	}
 	m.mu.Unlock()
 
-	go m.runLoop(ctx, acc, doneCh)
+	go m.runLoop(ctx, cancel, acc, doneCh)
 }
 
 // Stop cancels the active polling goroutine and sends a best-effort 2s notifystop.
@@ -187,8 +187,9 @@ func (m *Monitor) SendReply(ctx context.Context, accountID, toUserID, contextTok
 	return err
 }
 
-func (m *Monitor) runLoop(ctx context.Context, initialAcc storage.WeChatAccount, doneCh chan struct{}) {
+func (m *Monitor) runLoop(ctx context.Context, cancel context.CancelFunc, initialAcc storage.WeChatAccount, doneCh chan struct{}) {
 	defer close(doneCh)
+	defer cancel()
 
 	m.client.NotifyLifecycle(ctx, initialAcc.BaseURL, initialAcc.BotToken, "notifystart")
 	defer func() {
@@ -308,13 +309,13 @@ func (m *Monitor) processBatch(ctx context.Context, acc storage.WeChatAccount, m
 		}
 	}
 
-	var rtCfg config.RuntimeSettings
+	rtCfg := config.DefaultRuntimeSettings(m.baseCfg)
 	if m.hooks.LoadSettings != nil {
 		if loaded, err := m.hooks.LoadSettings(ctx); err == nil {
 			rtCfg = loaded
+		} else {
+			m.logger.Warn("wechat load runtime settings failed, using defaults", "err", err)
 		}
-	} else {
-		rtCfg = config.DefaultRuntimeSettings(m.baseCfg)
 	}
 
 	items := make([]storage.IngestItem, 0, len(msgs))
@@ -369,7 +370,25 @@ func (m *Monitor) processBatch(ctx context.Context, acc storage.WeChatAccount, m
 	// Single ACID transaction: enqueue messages + attachments + unauthorized audits + persist context_token + advance cursor!
 	res, err := m.store.IngestBatchAndAdvanceCursor(ctx, "wechat", acc.AccountID, items, nextCursor, nil)
 	if err != nil {
+		// Clean up newly staged files from rolled-back batch so staging quota is never leaked.
+		if m.stager != nil {
+			for _, it := range items {
+				for _, att := range it.Attachments {
+					m.stager.RemoveStagedFile(att.StoredFilename)
+				}
+			}
+		}
 		return err
+	}
+	// Clean up staged files belonging to deduplicated items so orphan files never accumulate.
+	if m.stager != nil {
+		for _, dupIdx := range res.DuplicateIndices {
+			if dupIdx >= 0 && dupIdx < len(items) {
+				for _, att := range items[dupIdx].Attachments {
+					m.stager.RemoveStagedFile(att.StoredFilename)
+				}
+			}
+		}
 	}
 
 	if res.Inserted > 0 || res.Rejected > 0 {
@@ -381,6 +400,10 @@ func (m *Monitor) processBatch(ctx context.Context, acc storage.WeChatAccount, m
 
 	for _, r := range immediateReplies {
 		if sendErr := m.client.SendTextReply(ctx, acc.BaseURL, acc.BotToken, r.toUser, r.ctxToken, "", r.text); sendErr != nil {
+			if errors.Is(sendErr, ErrStaleToken) {
+				m.tripCircuitBreaker(acc.AccountID, "command sendmessage returned -14 (token revoked/expired)")
+				break
+			}
 			m.logger.Warn("wechat command reply failed", "err", sendErr)
 		}
 	}
@@ -412,20 +435,21 @@ func (m *Monitor) normalizeAndStageMessage(
 	var mediaErrors []string
 	var kindsSeen []string
 
-	maxImage := int64(25 << 20)
 	maxFile := rtCfg.MaxFileBytes
+	if maxFile <= 0 {
+		maxFile = 25 << 20
+	}
+	// Align image quota with UI "单文件/图片上限 (MiB)" (rtCfg.MaxFileBytes) while respecting static fallback.
+	maxImage := maxFile
 	maxVoice := int64(5 << 20)
 	maxVideo := rtCfg.MaxVideoBytes
 	if m.baseCfg != nil {
-		if m.baseCfg.MaxImageBytes > 0 {
+		if m.baseCfg.MaxImageBytes > 0 && rtCfg.MaxFileBytes <= 0 {
 			maxImage = m.baseCfg.MaxImageBytes
 		}
 		if m.baseCfg.MaxVoiceBytes > 0 {
 			maxVoice = m.baseCfg.MaxVoiceBytes
 		}
-	}
-	if maxFile <= 0 {
-		maxFile = 25 << 20
 	}
 	if maxVideo <= 0 {
 		maxVideo = 50 << 20
@@ -462,7 +486,7 @@ func (m *Monitor) normalizeAndStageMessage(
 				MaxBytes:     maxImage,
 			}, item.ImageItem.Media, item.ImageItem.AESKey)
 			if err != nil {
-				mediaErrors = append(mediaErrors, "图片下载/解密失败: "+err.Error())
+				mediaErrors = append(mediaErrors, "图片下载/解密失败: "+security.RedactString(err.Error()))
 			} else {
 				attachments = append(attachments, *att)
 			}
@@ -485,11 +509,12 @@ func (m *Monitor) normalizeAndStageMessage(
 				}, item.VoiceItem.Media, "")
 				if err != nil {
 					// If media download failed but we have native WeChat text transcript, keep transcript and record error!
+					safeErr := security.RedactString(err.Error())
 					if transcript != "" {
 						textParts = append(textParts, fmt.Sprintf("[语音转写] %s", transcript))
-						mediaErrors = append(mediaErrors, "语音音频下载失败（已保留微信转写文字）: "+err.Error())
+						mediaErrors = append(mediaErrors, "语音音频下载失败（已保留微信转写文字）: "+safeErr)
 					} else {
-						mediaErrors = append(mediaErrors, "语音下载/转码失败: "+err.Error())
+						mediaErrors = append(mediaErrors, "语音下载/转码失败: "+safeErr)
 					}
 				} else {
 					attachments = append(attachments, *att)
@@ -519,7 +544,7 @@ func (m *Monitor) normalizeAndStageMessage(
 				MaxBytes:     maxFile,
 			}, item.FileItem.Media, "")
 			if err != nil {
-				mediaErrors = append(mediaErrors, "文件下载/解密失败: "+err.Error())
+				mediaErrors = append(mediaErrors, "文件下载/解密失败: "+security.RedactString(err.Error()))
 			} else {
 				attachments = append(attachments, *att)
 			}
@@ -544,7 +569,7 @@ func (m *Monitor) normalizeAndStageMessage(
 				DurationMS:   item.VideoItem.PlayLength * 1000,
 			}, item.VideoItem.Media, "")
 			if err != nil {
-				mediaErrors = append(mediaErrors, "视频下载/解密失败: "+err.Error())
+				mediaErrors = append(mediaErrors, "视频下载/解密失败: "+security.RedactString(err.Error()))
 			} else {
 				attachments = append(attachments, *att)
 			}
@@ -687,11 +712,16 @@ func (m *Monitor) tripCircuitBreaker(accountID, reason string) {
 	m.logger.Error("wechat circuit breaker tripped (-14)", "account_id", accountID)
 	_ = m.store.UpdateWeChatAccountStatus(context.Background(), accountID, "auth_expired", reason)
 	_ = m.store.AddAuditEvent(context.Background(), "wechat_token_expired", "wechat", "system", "circuit breaker tripped on errcode=-14")
-	m.setState(func(s *MonitorState) {
-		s.Running = false
-		s.Status = "auth_expired"
-		s.LastError = reason
-	})
+	m.mu.Lock()
+	cancel := m.cancelFn
+	m.cancelFn = nil
+	m.state.Running = false
+	m.state.Status = "auth_expired"
+	m.state.LastError = security.RedactString(reason)
+	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 func (m *Monitor) setState(fn func(*MonitorState)) {
@@ -709,8 +739,25 @@ func extractExternalMsgID(msg WeixinMessage) string {
 			return s
 		}
 	}
-	id, _ := security.NewUUID()
-	return "fallback-" + id
+	// Deterministic fallback fingerprint so batch replay still deduplicates cleanly via UNIQUE index.
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "%s|%d|%d", strings.TrimSpace(msg.FromUserID), msg.CreateTimeMS, len(msg.ItemList))
+	for _, it := range msg.ItemList {
+		fmt.Fprintf(&sb, "|%d", it.Type)
+		if it.TextItem != nil {
+			sb.WriteString(":" + it.TextItem.Text)
+		}
+		if it.FileItem != nil {
+			sb.WriteString(":" + it.FileItem.FileName + ":" + it.FileItem.MD5)
+		}
+		if it.ImageItem != nil {
+			sb.WriteString(":" + it.ImageItem.MD5)
+		}
+		if it.VideoItem != nil {
+			sb.WriteString(":" + it.VideoItem.VideoMD5)
+		}
+	}
+	return "fallback-" + security.SHA256Hex(sb.String())[:16]
 }
 
 func summarizeRefMsg(ref *RefMessage) string {
@@ -749,8 +796,8 @@ func normalizePlaytimeMS(v int) int {
 	if v <= 0 {
 		return 0
 	}
-	// WeChat sometimes sends playtime in milliseconds (e.g., 5400) or seconds (e.g., 6).
-	if v < 300 {
+	// WeChat voice messages are capped at 60s; values <= 60 are seconds while larger values are milliseconds.
+	if v <= 60 {
 		return v * 1000
 	}
 	return v

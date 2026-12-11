@@ -256,4 +256,94 @@ func TestCrashRecoveryAndVacuumBackup(t *testing.T) {
 	if !found["capture.db"] || !found["staging/att1.png"] {
 		t.Fatalf("backup archive missing expected files: %+v", found)
 	}
+
+	// Second backup within the same second must succeed with a distinct archive path.
+	archivePath2, err := store.CreateConsistentBackup(ctx, stagingDir, backupDir, 5)
+	if err != nil || archivePath2 == archivePath {
+		t.Fatalf("same-second backup collision: path1=%s path2=%s err=%v", archivePath, archivePath2, err)
+	}
+}
+
+func TestFixedWidthTimestampStatsSessionPruneAndStatusGuards(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	store, err := Open(ctx, filepath.Join(tmp, "capture.db"), nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close(ctx)
+
+	// EnsureAdminUser rejects malformed PHC hash
+	if _, err := store.EnsureAdminUser(ctx, "", "broken_hash"); err == nil {
+		t.Fatalf("expected error on invalid admin password hash")
+	}
+
+	// Insert a message inside the first second of today (00:00:00.123456789) and verify GetStats counts it.
+	loc, _ := time.LoadLocation("Asia/Shanghai")
+	nowLocal := time.Now().In(loc)
+	firstSecondToday := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 123456789, loc).UTC()
+	_, err = store.EnqueueSingleMessage(ctx, Message{
+		ID:            "first-sec-msg",
+		Channel:       "web",
+		AccountID:     "admin",
+		ExternalMsgID: "ext-first-sec",
+		SenderID:      "admin",
+		MsgType:       "text",
+		RouteAlias:    "daily_inbox",
+		ContentText:   "midnight note",
+		PayloadSHA256: "h-mid",
+		Status:        StatusPending,
+		ReplyStatus:   ReplySkipped,
+		CreatedAt:     firstSecondToday,
+	}, nil)
+	if err != nil {
+		t.Fatalf("enqueue first-sec-msg: %v", err)
+	}
+
+	stats, err := store.GetStats(ctx, "Asia/Shanghai")
+	if err != nil {
+		t.Fatalf("GetStats: %v", err)
+	}
+	if stats.TodayTotal != 1 || stats.PendingCount != 1 {
+		t.Fatalf("expected TodayTotal=1 PendingCount=1 for 00:00:00.123456789, got %+v", stats)
+	}
+
+	// Mark processing: ListMessages("pending") MUST include processing items to match PendingCount.
+	claimed, err := store.ClaimNextPending(ctx)
+	if err != nil || claimed == nil {
+		t.Fatalf("ClaimNextPending: %v", err)
+	}
+	pendingList, err := store.ListMessages(ctx, StatusPending, "all", 20)
+	if err != nil || len(pendingList) != 1 {
+		t.Fatalf("ListMessages(pending) should include processing items, got %d err=%v", len(pendingList), err)
+	}
+
+	// Mark completed and verify stale ManualAbandonMessage cannot revert completed -> failed.
+	if err := store.MarkCompleted(ctx, "first-sec-msg", "doc1", "收集箱/today", "20261211000000-abcdef1", "ok"); err != nil {
+		t.Fatalf("MarkCompleted: %v", err)
+	}
+	abandoned, err := store.ManualAbandonMessage(ctx, "first-sec-msg", "stale ui click", "")
+	if err != nil || abandoned {
+		t.Fatalf("ManualAbandonMessage must not overwrite completed record: abandoned=%v err=%v", abandoned, err)
+	}
+	got, _ := store.GetMessage(ctx, "first-sec-msg")
+	if got.Status != StatusCompleted {
+		t.Fatalf("expected status to remain completed, got %s", got.Status)
+	}
+
+	// PruneExpiredSessions removes expired sessions while keeping valid ones.
+	if _, err := store.CreateSession(ctx, -time.Minute); err != nil {
+		t.Fatalf("CreateSession expired: %v", err)
+	}
+	validSess, err := store.CreateSession(ctx, time.Hour)
+	if err != nil {
+		t.Fatalf("CreateSession valid: %v", err)
+	}
+	removed, err := store.PruneExpiredSessions(ctx, 12*time.Hour)
+	if err != nil || removed != 1 {
+		t.Fatalf("PruneExpiredSessions: removed=%d err=%v", removed, err)
+	}
+	if s, err := store.GetSession(ctx, validSess.ID, 12*time.Hour); err != nil || s == nil {
+		t.Fatalf("valid session was unexpectedly pruned: %v", err)
+	}
 }

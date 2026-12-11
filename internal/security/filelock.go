@@ -9,7 +9,6 @@ import (
 // FileLock holds an exclusive advisory flock preventing duplicate instances from polling concurrently.
 type FileLock struct {
 	file *os.File
-	path string
 }
 
 // AcquireFileLock opens path with 0600 permissions and acquires a non-blocking exclusive flock.
@@ -24,7 +23,7 @@ func AcquireFileLock(path string) (*FileLock, error) {
 	}
 	_ = f.Truncate(0)
 	_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
-	return &FileLock{file: f, path: path}, nil
+	return &FileLock{file: f}, nil
 }
 
 // Release unlocks and closes the lock file.

@@ -40,31 +40,43 @@ func HashPassword(plain string) (string, error) {
 	), nil
 }
 
-// VerifyPassword verifies a plaintext password against a PHC Argon2id hash in constant time.
-func VerifyPassword(plain, encoded string) (bool, error) {
+// ValidatePasswordHash verifies that encoded is a well-formed PHC Argon2id hash string.
+func ValidatePasswordHash(encoded string) error {
+	_, _, _, _, _, err := parsePasswordHash(encoded)
+	return err
+}
+
+func parsePasswordHash(encoded string) (mem, iters uint32, par uint8, salt, expectedHash []byte, err error) {
 	parts := strings.Split(encoded, "$")
-	if len(parts) != 6 || parts[1] != "argon2id" {
-		return false, errors.New("invalid argon2id hash format")
+	if len(parts) != 6 || parts[0] != "" || parts[1] != "argon2id" {
+		return 0, 0, 0, nil, nil, errors.New("invalid argon2id hash format")
 	}
 	var version int
 	if _, err := fmt.Sscanf(parts[2], "v=%d", &version); err != nil || version != argon2.Version {
-		return false, errors.New("unsupported argon2id version")
+		return 0, 0, 0, nil, nil, errors.New("unsupported argon2id version")
 	}
-	var mem, iters uint32
-	var par uint8
 	if _, err := fmt.Sscanf(parts[3], "m=%d,t=%d,p=%d", &mem, &iters, &par); err != nil {
-		return false, errors.New("invalid argon2id parameters")
+		return 0, 0, 0, nil, nil, errors.New("invalid argon2id parameters")
 	}
-	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
+	salt, err = base64.RawStdEncoding.DecodeString(parts[4])
 	if err != nil {
-		return false, fmt.Errorf("decode salt: %w", err)
+		return 0, 0, 0, nil, nil, fmt.Errorf("decode salt: %w", err)
 	}
-	expectedHash, err := base64.RawStdEncoding.DecodeString(parts[5])
+	expectedHash, err = base64.RawStdEncoding.DecodeString(parts[5])
 	if err != nil {
-		return false, fmt.Errorf("decode hash: %w", err)
+		return 0, 0, 0, nil, nil, fmt.Errorf("decode hash: %w", err)
 	}
-	if len(expectedHash) == 0 || mem == 0 || iters == 0 || par == 0 {
-		return false, errors.New("invalid argon2id parameters")
+	if len(salt) == 0 || len(expectedHash) == 0 || mem == 0 || iters == 0 || par == 0 {
+		return 0, 0, 0, nil, nil, errors.New("invalid argon2id parameters")
+	}
+	return mem, iters, par, salt, expectedHash, nil
+}
+
+// VerifyPassword verifies a plaintext password against a PHC Argon2id hash in constant time.
+func VerifyPassword(plain, encoded string) (bool, error) {
+	mem, iters, par, salt, expectedHash, err := parsePasswordHash(encoded)
+	if err != nil {
+		return false, err
 	}
 	actualHash := argon2.IDKey([]byte(plain), salt, iters, mem, par, uint32(len(expectedHash)))
 	return subtle.ConstantTimeCompare(actualHash, expectedHash) == 1, nil

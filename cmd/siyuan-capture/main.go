@@ -58,12 +58,20 @@ func runHealthcheck() error {
 	if bindAddr == "" {
 		bindAddr = "0.0.0.0:8090"
 	}
-	_, port, err := net.SplitHostPort(bindAddr)
+	host, port, err := net.SplitHostPort(bindAddr)
 	if err != nil || port == "" {
+		host = "127.0.0.1"
 		port = "8090"
 	}
-	probeURL := fmt.Sprintf("http://127.0.0.1:%s/health/live", port)
-	client := &http.Client{Timeout: 2 * time.Second}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	probeURL := fmt.Sprintf("http://%s/health/live", net.JoinHostPort(host, port))
+	// Explicitly disable Proxy so container HTTP_PROXY env vars never hijack local health probes.
+	client := &http.Client{
+		Timeout:   2 * time.Second,
+		Transport: &http.Transport{Proxy: nil},
+	}
 	resp, err := client.Get(probeURL)
 	if err != nil {
 		return err
@@ -162,6 +170,7 @@ func runServe() error {
 	if err != nil {
 		return fmt.Errorf("init silk wasm transcoder: %w", err)
 	}
+	silkTranscoder.SetMaxInputBytes(int(cfg.MaxVoiceBytes))
 	stager := media.NewStager(cfg.StagingDir(), cfg.MaxStagingBytes, silkTranscoder)
 
 	// Initialize core worker
@@ -231,16 +240,19 @@ func runServe() error {
 		close(httpErrCh)
 	}()
 
+	var serveErr error
 	select {
 	case <-rootCtx.Done():
 		logger.Info("shutdown signal received, starting graceful shutdown")
 	case err := <-httpErrCh:
 		if err != nil {
-			return fmt.Errorf("http server error: %w", err)
+			serveErr = fmt.Errorf("http server error: %w", err)
+			logger.Error("http server stopped unexpectedly, shutting down subsystems", "err", err)
 		}
+		stopSignals()
 	}
 
-	// Graceful shutdown sequence:
+	// Graceful shutdown sequence (runs on BOTH signal and unexpected HTTP error before closing SQLite):
 	// 1. Cancel WeChat binding + long-polling (with best-effort 2s notifyStop)
 	wxBinder.Cancel()
 	wxMonitor.Stop()
@@ -250,12 +262,12 @@ func runServe() error {
 	_ = httpServer.Shutdown(httpShutdownCtx)
 	cancelHTTP()
 
-	// 3. Wait for in-flight single SiYuan write to settle (worker waits up to 10s internally)
+	// 3. Wait for in-flight single SiYuan write to settle cleanly before closing SQLite
 	wg.Wait()
 
 	// 4. SQLite WAL TRUNCATE checkpoint & lock release run via defers
 	logger.Info("siyuan-capture stopped cleanly")
-	return nil
+	return serveErr
 }
 
 func initLogger(levelStr string) *slog.Logger {

@@ -1,33 +1,65 @@
-# macOS & IDE
+# macOS / Windows & editors
 .DS_Store
+._*
+Thumbs.db
 .idea/
 .vscode/
 *.swp
+*.swo
 *.bak
 *.tmp
+*.orig
+*~
 *.log
 
 # Local planning, research docs & PoC scripts (not pushed to remote)
 PROMPT.md
-docs/research/
+docs/
 poc/
 
-# Local AI agent tool directories
+# Local AI agent tool directories & personal overrides
 .claude/
 .cursor/
 .gemini/
+.codex/
+.windsurf/
+.aider*
+CLAUDE.local.md
+AGENTS.local.md
 
-# Runtime data & secrets
+# Runtime data, secrets & local certificates
 .env
+.env.*
+!.env.example
+secrets/
 data/
 *.db
 *.db-wal
 *.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
 *.lock
 *.tar.gz
+*.pem
+*.key
+*.crt
+compose.override.yaml
+compose.override.yml
+docker-compose.override.yml
 
-# Build outputs
+# Go build, test, coverage & profiling outputs
 /siyuan-capture
 /bin/
 /dist/
+*.test
+*.out
+*.cover
 coverage.out
+coverage.html
+*.prof
+go.work
+go.work.sum

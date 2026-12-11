@@ -27,7 +27,7 @@ func (s *Store) IngestBatchAndAdvanceCursor(
 	defer s.writeMu.Unlock()
 
 	var res IngestResult
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := formatTime(time.Now())
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -75,7 +75,7 @@ VALUES ('unauthorized_sender_dropped', ?, ?, ?, ?)`,
 		}
 		createdStr := now
 		if !msg.CreatedAt.IsZero() {
-			createdStr = msg.CreatedAt.UTC().Format(time.RFC3339Nano)
+			createdStr = formatTime(msg.CreatedAt)
 		}
 
 		sealedCtxTok, err := s.secrets.Seal("msg_ctx:"+msg.ID, item.ContextTok)
@@ -95,15 +95,16 @@ INSERT OR IGNORE INTO messages(
 			msg.ID, channel, accountID, msg.ExternalMsgID, msg.SenderID, msg.SenderHash,
 			msg.MsgType, msg.RouteAlias, msg.Command, msg.Title, msg.ContentText, msg.RenderedMarkdown,
 			msg.RefSummary, msg.RefSvrID, sealedCtxTok, msg.PayloadSHA256,
-			msg.Status, msg.ReplyStatus, msg.ReplyText, msg.ReplyError, boolToInt(msg.WriteStarted),
+			msg.Status, msg.ReplyStatus, security.RedactString(msg.ReplyText), security.RedactString(msg.ReplyError), boolToInt(msg.WriteStarted),
 			msg.SiYuanNotebookID, msg.SiYuanDocID, msg.SiYuanDocPath, msg.SiYuanBlockID,
-			msg.RetryCount, formatOptionalTime(msg.NextRetryAt), msg.LastError, createdStr, now)
+			msg.RetryCount, formatOptionalTime(msg.NextRetryAt), security.RedactString(msg.LastError), createdStr, now)
 		if err != nil {
 			return res, fmt.Errorf("insert message: %w", err)
 		}
 		affected, _ := execRes.RowsAffected()
 		if affected == 0 {
 			res.Duplicates++
+			res.DuplicateIndices = append(res.DuplicateIndices, idx)
 		} else {
 			res.Inserted++
 			for _, att := range item.Attachments {
@@ -174,7 +175,7 @@ func (s *Store) EnqueueSingleMessage(ctx context.Context, msg Message, attachmen
 			return "", err
 		}
 	}
-	res, err := s.IngestBatchAndAdvanceCursor(ctx, msg.Channel, msg.AccountID, []IngestItem{
+	_, err := s.IngestBatchAndAdvanceCursor(ctx, msg.Channel, msg.AccountID, []IngestItem{
 		{
 			Message:     msg,
 			Attachments: attachments,
@@ -184,9 +185,6 @@ func (s *Store) EnqueueSingleMessage(ctx context.Context, msg Message, attachmen
 	}, "", nil)
 	if err != nil {
 		return "", err
-	}
-	if res.Duplicates > 0 {
-		return msg.ID, nil
 	}
 	return msg.ID, nil
 }
@@ -210,7 +208,7 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryReport, error) {
 	defer s.writeMu.Unlock()
 
 	var report RecoveryReport
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := formatTime(time.Now())
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -247,7 +245,7 @@ func (s *Store) ClaimNextPending(ctx context.Context) (*Message, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := formatTime(time.Now())
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -281,34 +279,7 @@ func (s *Store) ListUncertainMessages(ctx context.Context, limit int) ([]Message
 	if limit <= 0 {
 		limit = 20
 	}
-	rows, err := s.db.QueryContext(ctx, `
-SELECT id FROM messages WHERE status = 'uncertain' ORDER BY updated_at ASC LIMIT ?`, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-
-	var out []Message
-	for _, id := range ids {
-		m, err := s.GetMessage(ctx, id)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, *m)
-	}
-	return out, nil
+	return s.queryMessagesBySQL(ctx, `SELECT id FROM messages WHERE status = 'uncertain' ORDER BY updated_at ASC LIMIT ?`, limit)
 }
 
 // ListPendingReplies returns messages whose SiYuan write completed (or failed permanently with user-facing notice)
@@ -317,12 +288,16 @@ func (s *Store) ListPendingReplies(ctx context.Context, limit int) ([]Message, e
 	if limit <= 0 {
 		limit = 20
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	return s.queryMessagesBySQL(ctx, `
 SELECT id FROM messages
 WHERE channel = 'wechat'
   AND reply_status = 'pending'
   AND (status = 'completed' OR (status = 'failed' AND reply_text <> ''))
 ORDER BY updated_at ASC LIMIT ?`, limit)
+}
+
+func (s *Store) queryMessagesBySQL(ctx context.Context, query string, args ...any) ([]Message, error) {
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -340,7 +315,7 @@ ORDER BY updated_at ASC LIMIT ?`, limit)
 		return nil, err
 	}
 
-	var out []Message
+	out := make([]Message, 0, len(ids))
 	for _, id := range ids {
 		m, err := s.GetMessage(ctx, id)
 		if err != nil {
@@ -355,7 +330,7 @@ ORDER BY updated_at ASC LIMIT ?`, limit)
 func (s *Store) MarkWriteStarted(ctx context.Context, msgID, notebookID, docID, docPath, blockID, renderedMD string) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := formatTime(time.Now())
 	_, err := s.db.ExecContext(ctx, `
 UPDATE messages
 SET write_started = 1,
@@ -373,7 +348,7 @@ WHERE id = ?`, notebookID, docID, docPath, blockID, renderedMD, now, msgID)
 func (s *Store) MarkCompleted(ctx context.Context, msgID, docID, docPath, blockID, replyText string) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := formatTime(time.Now())
 	_, err := s.db.ExecContext(ctx, `
 UPDATE messages
 SET status = 'completed',
@@ -383,15 +358,58 @@ SET status = 'completed',
     reply_text = CASE WHEN ? <> '' THEN ? ELSE reply_text END,
     last_error = '',
     updated_at = ?
-WHERE id = ?`, docID, docID, docPath, docPath, blockID, blockID, replyText, replyText, now, msgID)
+WHERE id = ?`, docID, docID, docPath, docPath, blockID, blockID, security.RedactString(replyText), security.RedactString(replyText), now, msgID)
 	return err
+}
+
+// ManualConfirmCompleted marks an uncertain/failed/retrying message as completed after operator verification.
+// Guarded by a status precondition so stale UI actions can never overwrite already-completed or in-flight items.
+func (s *Store) ManualConfirmCompleted(ctx context.Context, msgID, replyText string) (bool, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	now := formatTime(time.Now())
+	safeReply := security.RedactString(replyText)
+	res, err := s.db.ExecContext(ctx, `
+UPDATE messages
+SET status = 'completed',
+    reply_text = CASE WHEN ? <> '' THEN ? ELSE reply_text END,
+    last_error = '',
+    updated_at = ?
+WHERE id = ? AND status IN ('uncertain', 'failed', 'retrying')`, safeReply, safeReply, now, msgID)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// ManualAbandonMessage marks an uncertain/retrying/pending message as failed after operator confirmation.
+// Guarded by a status precondition so it can never revert an already-completed message back to failed.
+func (s *Store) ManualAbandonMessage(ctx context.Context, msgID, lastErr, replyText string) (bool, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	now := formatTime(time.Now())
+	safeReply := security.RedactString(replyText)
+	res, err := s.db.ExecContext(ctx, `
+UPDATE messages
+SET status = 'failed',
+    last_error = ?,
+    reply_text = CASE WHEN ? <> '' THEN ? ELSE reply_text END,
+    updated_at = ?
+WHERE id = ? AND status IN ('uncertain', 'retrying', 'pending')`, security.RedactString(lastErr), safeReply, safeReply, now, msgID)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 // MarkRetrying schedules exponential backoff retry for a message.
 func (s *Store) MarkRetrying(ctx context.Context, msgID string, retryCount int, nextRetry time.Time, lastErr string, resetWriteStarted bool) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := formatTime(time.Now())
+	nextStr := formatTime(nextRetry)
 	if resetWriteStarted {
 		_, err := s.db.ExecContext(ctx, `
 UPDATE messages
@@ -401,7 +419,7 @@ SET status = 'retrying',
     next_retry_at = ?,
     last_error = ?,
     updated_at = ?
-WHERE id = ?`, retryCount, nextRetry.UTC().Format(time.RFC3339Nano), security.RedactString(lastErr), now, msgID)
+WHERE id = ?`, retryCount, nextStr, security.RedactString(lastErr), now, msgID)
 		return err
 	}
 	_, err := s.db.ExecContext(ctx, `
@@ -411,15 +429,37 @@ SET status = 'retrying',
     next_retry_at = ?,
     last_error = ?,
     updated_at = ?
-WHERE id = ?`, retryCount, nextRetry.UTC().Format(time.RFC3339Nano), security.RedactString(lastErr), now, msgID)
+WHERE id = ?`, retryCount, nextStr, security.RedactString(lastErr), now, msgID)
 	return err
+}
+
+// ResetForImmediateRetry atomically clears write_started and re-queues an uncertain/failed message for immediate write
+// after getBlockAttrs confirmed the deterministic block does not exist on SiYuan.
+func (s *Store) ResetForImmediateRetry(ctx context.Context, msgID, reason string) (bool, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	now := formatTime(time.Now())
+	res, err := s.db.ExecContext(ctx, `
+UPDATE messages
+SET status = 'retrying',
+    write_started = 0,
+    retry_count = 0,
+    next_retry_at = ?,
+    last_error = ?,
+    updated_at = ?
+WHERE id = ? AND status IN ('uncertain', 'failed', 'retrying')`, now, security.RedactString(reason), now, msgID)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 // MarkUncertain moves a message into 'uncertain' for automatic/manual reconciliation via getBlockAttrs.
 func (s *Store) MarkUncertain(ctx context.Context, msgID, lastErr string) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := formatTime(time.Now())
 	_, err := s.db.ExecContext(ctx, `
 UPDATE messages
 SET status = 'uncertain',
@@ -433,14 +473,15 @@ WHERE id = ?`, security.RedactString(lastErr), now, msgID)
 func (s *Store) MarkFailed(ctx context.Context, msgID, lastErr, replyText string) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := formatTime(time.Now())
+	safeReply := security.RedactString(replyText)
 	_, err := s.db.ExecContext(ctx, `
 UPDATE messages
 SET status = 'failed',
     last_error = ?,
     reply_text = CASE WHEN ? <> '' THEN ? ELSE reply_text END,
     updated_at = ?
-WHERE id = ?`, security.RedactString(lastErr), replyText, replyText, now, msgID)
+WHERE id = ?`, security.RedactString(lastErr), safeReply, safeReply, now, msgID)
 	return err
 }
 
@@ -448,7 +489,7 @@ WHERE id = ?`, security.RedactString(lastErr), replyText, replyText, now, msgID)
 func (s *Store) UpdateReplyStatus(ctx context.Context, msgID, replyStatus, replyErr string) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := formatTime(time.Now())
 	_, err := s.db.ExecContext(ctx, `
 UPDATE messages
 SET reply_status = ?,
@@ -458,33 +499,24 @@ WHERE id = ?`, replyStatus, security.RedactString(replyErr), now, msgID)
 	return err
 }
 
-// ManualRetryMessage resets a failed or uncertain message to pending so the worker processes it again.
-func (s *Store) ManualRetryMessage(ctx context.Context, msgID string, resetBlockID bool) error {
+// ManualRetryMessage resets a failed, uncertain, or retrying message to pending so the worker processes it again.
+func (s *Store) ManualRetryMessage(ctx context.Context, msgID string) (bool, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	if resetBlockID {
-		_, err := s.db.ExecContext(ctx, `
+	now := formatTime(time.Now())
+	res, err := s.db.ExecContext(ctx, `
 UPDATE messages
 SET status = 'pending',
-    write_started = 0,
-    siyuan_block_id = '',
     retry_count = 0,
     next_retry_at = '',
     last_error = '',
     updated_at = ?
 WHERE id = ? AND status IN ('failed', 'uncertain', 'retrying')`, now, msgID)
-		return err
+	if err != nil {
+		return false, err
 	}
-	_, err := s.db.ExecContext(ctx, `
-UPDATE messages
-SET status = 'pending',
-    retry_count = 0,
-    next_retry_at = '',
-    last_error = '',
-    updated_at = ?
-WHERE id = ? AND status IN ('failed', 'uncertain', 'retrying')`, now, msgID)
-	return err
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 // UpdateAttachmentAssetPath records a successfully uploaded SiYuan asset path immediately to prevent duplicate uploads on retry.
@@ -569,13 +601,16 @@ FROM attachments WHERE message_id = ? ORDER BY created_at ASC`, messageID)
 }
 
 // ListMessages queries recent messages with optional status and channel filters.
+// Status filter "pending" matches both 'pending' and 'processing' to align with DashboardStats.PendingCount.
 func (s *Store) ListMessages(ctx context.Context, statusFilter, channelFilter string, limit int) ([]Message, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
 	query := `SELECT id FROM messages WHERE 1=1`
 	var args []any
-	if statusFilter != "" && statusFilter != "all" {
+	if statusFilter == StatusPending {
+		query += ` AND status IN ('pending', 'processing')`
+	} else if statusFilter != "" && statusFilter != "all" {
 		query += ` AND status = ?`
 		args = append(args, statusFilter)
 	}
@@ -586,36 +621,10 @@ func (s *Store) ListMessages(ctx context.Context, statusFilter, channelFilter st
 	query += ` ORDER BY created_at DESC LIMIT ?`
 	args = append(args, limit)
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-
-	out := make([]Message, 0, len(ids))
-	for _, id := range ids {
-		m, err := s.GetMessage(ctx, id)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, *m)
-	}
-	return out, nil
+	return s.queryMessagesBySQL(ctx, query, args...)
 }
 
-// GetStats returns dashboard queue and today's capture metrics using the specified timezone.
+// GetStats returns a single-query consistent snapshot of queue and today's capture metrics using tzName.
 func (s *Store) GetStats(ctx context.Context, tzName string) (DashboardStats, error) {
 	var st DashboardStats
 	loc, err := time.LoadLocation(tzName)
@@ -623,16 +632,31 @@ func (s *Store) GetStats(ctx context.Context, tzName string) (DashboardStats, er
 		loc = time.UTC
 	}
 	nowLocal := time.Now().In(loc)
-	startOfDayUTC := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, loc).UTC().Format(time.RFC3339Nano)
+	startOfDayUTC := formatTime(time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, loc))
 
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE created_at >= ?`, startOfDayUTC).Scan(&st.TodayTotal)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE created_at >= ? AND status = 'completed'`, startOfDayUTC).Scan(&st.TodayCompleted)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE created_at >= ? AND status IN ('failed', 'uncertain')`, startOfDayUTC).Scan(&st.TodayFailed)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE status IN ('pending', 'processing')`).Scan(&st.PendingCount)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE status = 'retrying'`).Scan(&st.RetryingCount)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE status = 'uncertain'`).Scan(&st.UncertainCount)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE status = 'failed'`).Scan(&st.FailedCount)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE status = 'completed'`).Scan(&st.CompletedTotal)
+	err = s.db.QueryRowContext(ctx, `
+SELECT
+    COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN created_at >= ? AND status = 'completed' THEN 1 ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN created_at >= ? AND status IN ('failed', 'uncertain') THEN 1 ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN status IN ('pending', 'processing') THEN 1 ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN status = 'retrying' THEN 1 ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN status = 'uncertain' THEN 1 ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0)
+FROM messages`, startOfDayUTC, startOfDayUTC, startOfDayUTC).Scan(
+		&st.TodayTotal,
+		&st.TodayCompleted,
+		&st.TodayFailed,
+		&st.PendingCount,
+		&st.RetryingCount,
+		&st.UncertainCount,
+		&st.FailedCount,
+		&st.CompletedTotal,
+	)
+	if err != nil {
+		return st, fmt.Errorf("query dashboard stats: %w", err)
+	}
 	return st, nil
 }
 
@@ -693,7 +717,7 @@ func (s *Store) SaveWeChatAccount(ctx context.Context, acc WeChatAccount) error 
 	if acc.Status == "" {
 		acc.Status = "active"
 	}
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := formatTime(time.Now())
 	_, err = s.db.ExecContext(ctx, `
 INSERT INTO wechat_accounts(account_id, bot_token, base_url, owner_user_id, allowed_senders_json, status, last_error, updated_at)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -763,7 +787,7 @@ func (s *Store) ListKnownWeChatTokens(ctx context.Context) ([]string, error) {
 func (s *Store) UpdateWeChatAccountStatus(ctx context.Context, accountID, status, lastErr string) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := formatTime(time.Now())
 	_, err := s.db.ExecContext(ctx, `
 UPDATE wechat_accounts SET status = ?, last_error = ?, updated_at = ? WHERE account_id = ?`,
 		status, security.RedactString(lastErr), now, accountID)
@@ -779,7 +803,7 @@ func (s *Store) UpdateWeChatWhitelist(ctx context.Context, accountID string, sen
 	if err != nil {
 		return err
 	}
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := formatTime(time.Now())
 	_, err = s.db.ExecContext(ctx, `
 UPDATE wechat_accounts SET allowed_senders_json = ?, updated_at = ? WHERE account_id = ?`,
 		string(raw), now, accountID)
@@ -811,7 +835,7 @@ func formatOptionalTime(t time.Time) string {
 	if t.IsZero() {
 		return ""
 	}
-	return t.UTC().Format(time.RFC3339Nano)
+	return formatTime(t)
 }
 
 func dedupeStrings(in []string) []string {

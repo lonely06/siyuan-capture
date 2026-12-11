@@ -1,6 +1,6 @@
 {{define "wechat_qr_panel"}}
 <div id="wechat-qr-panel"
-     {{if .BindSnap.Active}}hx-get="/channels/wechat/qr-panel" hx-trigger="every 2s" hx-swap="outerHTML"{{end}}>
+     {{if and .BindSnap.Active (not .BindSnap.NeedsPIN)}}hx-get="/channels/wechat/qr-panel" hx-trigger="every 2s" hx-swap="outerHTML"{{end}}>
   <div style="margin-bottom:0.65rem;">
     {{if eq .BindSnap.State "waiting_scan"}}
       <span class="badge badge-warn"><span class="dot"></span>等待扫码</span>
@@ -36,7 +36,7 @@
       <form method="post" action="/channels/wechat/bind/pin" style="margin-top:0.6rem;">
         <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
         <div class="actions">
-          <input type="text" name="verify_code" inputmode="numeric" pattern="[0-9A-Za-z]{4,12}" placeholder="例如 654321" required style="max-width:190px;">
+          <input type="text" name="verify_code" aria-label="手机微信 PIN 数字验证码" autocomplete="one-time-code" inputmode="numeric" pattern="[0-9A-Za-z]{1,16}" maxlength="16" placeholder="例如 654321" required style="max-width:190px;">
           <button type="submit" class="btn">提交 PIN 码</button>
         </div>
       </form>

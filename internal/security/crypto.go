@@ -108,6 +108,9 @@ func (s *SecretBox) Open(aad, stored string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("decode nonce: %w", err)
 	}
+	if len(nonce) != s.aead.NonceSize() {
+		return "", errors.New("malformed encrypted credential nonce length")
+	}
 	ct, err := base64.RawStdEncoding.DecodeString(parts[1])
 	if err != nil {
 		return "", fmt.Errorf("decode ciphertext: %w", err)

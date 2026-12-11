@@ -149,9 +149,10 @@ type IngestItem struct {
 
 // IngestResult reports the exact outcome of an atomic batch transaction.
 type IngestResult struct {
-	Inserted   int
-	Duplicates int
-	Rejected   int
+	Inserted         int
+	Duplicates       int
+	Rejected         int
+	DuplicateIndices []int
 }
 
 // RecoveryReport summarizes startup crash-recovery transitions.

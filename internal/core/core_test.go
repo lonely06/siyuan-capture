@@ -46,6 +46,10 @@ func TestRouteTextAndTargetSegments(t *testing.T) {
 	if alias != RouteBookmarks || body != "https://example.com/article" {
 		t.Fatalf("pure url route failed: %s %s", alias, body)
 	}
+	alias, _, _, body = RouteText("HTTPS://EXAMPLE.COM/path", false, 800)
+	if alias != RouteBookmarks || body != "HTTPS://EXAMPLE.COM/path" {
+		t.Fatalf("uppercase scheme url route failed: %s %s", alias, body)
+	}
 
 	alias, cmd, title, body := RouteText("/doc 架构笔记\n第一行正文", false, 800)
 	if alias != RouteArticles || cmd != "/doc" || title != "架构笔记" || body != "第一行正文" {
@@ -238,5 +242,107 @@ func TestWorkerTimeoutReconciliationAndDecoupledReply(t *testing.T) {
 	// Running ProcessOnce again must do nothing (message is already completed!)
 	if worker.ProcessOnce(ctx) {
 		t.Fatalf("completed message should not be reprocessed after reply failure!")
+	}
+}
+
+func TestWorkerPreWriteReconcileDoesNotFallThroughAndVerifiesCaptureID(t *testing.T) {
+	var mu sync.Mutex
+	appendCalls := 0
+	failGetAttrs := true
+	mismatchCaptureID := false
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/attr/getBlockAttrs":
+			mu.Lock()
+			fail := failGetAttrs
+			mismatch := mismatchCaptureID
+			mu.Unlock()
+			if fail {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte("offline"))
+				return
+			}
+			if mismatch {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0,
+					"data": map[string]string{
+						"id":                "20261211120000-abcdef1",
+						"custom-capture-id": "other-msg-id",
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": -1, "msg": "block not found"})
+		case "/api/block/appendBlock":
+			mu.Lock()
+			appendCalls++
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": []any{}})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"progress": 100}})
+		}
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	tmp := t.TempDir()
+	store, err := storage.Open(ctx, filepath.Join(tmp, "capture.db"), nil)
+	if err != nil {
+		t.Fatalf("Open store: %v", err)
+	}
+	defer store.Close(ctx)
+
+	rt := config.DefaultRuntimeSettings(nil)
+	rt.SiYuanURL = srv.URL
+	rt.NotebookID = "nb1"
+	_ = store.SaveRuntimeSettings(ctx, rt, false, false)
+
+	worker := NewWorker(store, media.NewTestStager(filepath.Join(tmp, "staging"), 10<<20, nil, srv.Client()), &config.Config{DataDir: tmp},
+		func(r config.RuntimeSettings) (*siyuan.Client, error) {
+			return siyuan.NewClientWithHTTPClient(r.SiYuanURL, r.SiYuanToken, srv.Client()), nil
+		}, nil, nil)
+
+	_, err = store.EnqueueSingleMessage(ctx, storage.Message{
+		ID:            "msg-guard-1",
+		Channel:       "web",
+		AccountID:     "admin",
+		ExternalMsgID: "ext-guard-1",
+		SenderID:      "admin",
+		MsgType:       "text",
+		RouteAlias:    RouteDailyInbox,
+		ContentText:   "must not duplicate",
+		PayloadSHA256: "sha-guard",
+		WriteStarted:  true,
+		SiYuanBlockID: "20261211120000-abcdef1",
+	}, nil)
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+
+	// 1. When getBlockAttrs fails (SiYuan unreachable), Worker MUST mark uncertain and NEVER call appendBlock!
+	if !worker.ProcessOnce(ctx) {
+		t.Fatalf("expected ProcessOnce to claim message")
+	}
+	got, _ := store.GetMessage(ctx, "msg-guard-1")
+	if got.Status != storage.StatusUncertain {
+		t.Fatalf("expected uncertain when pre-write reconcile unreachable, got %s", got.Status)
+	}
+	if appendCalls != 0 {
+		t.Fatalf("appendBlock MUST NOT be called on unreachable pre-write reconcile, got %d", appendCalls)
+	}
+
+	// 2. When block exists with different custom-capture-id, ReconcileMessageNow must return error (never %!w(<nil>)) and keep uncertain.
+	mu.Lock()
+	failGetAttrs = false
+	mismatchCaptureID = true
+	mu.Unlock()
+	if _, err := worker.ReconcileMessageNow(ctx, "msg-guard-1"); err == nil || strings.Contains(err.Error(), "<nil>") {
+		t.Fatalf("expected mismatch error without <nil>, got %v", err)
+	}
+	got, _ = store.GetMessage(ctx, "msg-guard-1")
+	if got.Status != storage.StatusUncertain {
+		t.Fatalf("mismatched custom-capture-id must stay uncertain, got %s", got.Status)
 	}
 }

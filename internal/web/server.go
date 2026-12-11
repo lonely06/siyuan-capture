@@ -3,6 +3,7 @@ package web
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
 	"io/fs"
@@ -106,6 +107,16 @@ func NewServer(d Deps) (*Server, error) {
 				return "badge-muted"
 			}
 		},
+		"formatBytes": func(n int64) string {
+			switch {
+			case n >= 1<<20:
+				return fmt.Sprintf("%.1f MiB", float64(n)/(1<<20))
+			case n >= 1<<10:
+				return fmt.Sprintf("%.1f KiB", float64(n)/(1<<10))
+			default:
+				return fmt.Sprintf("%d B", n)
+			}
+		},
 	}
 
 	loginTmpl, err := template.New("login.html").Funcs(funcMap).ParseFS(webassets.TemplateFS, "templates/login.html")
@@ -161,11 +172,12 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /health/live", s.handleHealthLive)
 	s.mux.HandleFunc("GET /health/ready", s.handleHealthReady)
 
-	// Embedded static assets (block silk.wasm from public web serving — internal only!)
+	// Embedded static assets (block directory listing and silk.wasm from public web serving — internal only!)
 	staticSub, _ := fs.Sub(webassets.StaticFS, "static")
 	staticServer := http.FileServer(http.FS(staticSub))
 	s.mux.Handle("GET /static/", http.StripPrefix("/static/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(strings.ToLower(r.URL.Path), ".wasm") {
+		p := strings.TrimSpace(r.URL.Path)
+		if p == "" || p == "." || strings.HasSuffix(p, "/") || strings.HasSuffix(strings.ToLower(p), ".wasm") {
 			http.NotFound(w, r)
 			return
 		}
@@ -231,13 +243,25 @@ func (s *Server) requireAuth(next authedHandler) http.HandlerFunc {
 			return
 		}
 
+		// Clean up any multipart temp files created under /tmp before the handler returns.
+		defer func() {
+			if r.MultipartForm != nil {
+				_ = r.MultipartForm.RemoveAll()
+			}
+		}()
+
 		// Enforce CSRF + Origin/Sec-Fetch-Site validation on ALL state-changing methods!
 		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
 			if err := s.validateOrigin(r); err != nil {
 				http.Error(w, "Forbidden: "+err.Error(), http.StatusForbidden)
 				return
 			}
-			if !s.validateCSRF(r, sess) {
+			ok, tooLarge := s.validateCSRF(w, r, sess)
+			if tooLarge {
+				http.Error(w, "Payload Too Large: uploaded file exceeds configured size limit", http.StatusRequestEntityTooLarge)
+				return
+			}
+			if !ok {
 				http.Error(w, "Forbidden: invalid or missing CSRF token", http.StatusForbidden)
 				return
 			}
@@ -297,9 +321,9 @@ func (s *Server) validateOrigin(r *http.Request) error {
 	return nil
 }
 
-func (s *Server) validateCSRF(r *http.Request, sess *storage.Session) bool {
+func (s *Server) validateCSRF(w http.ResponseWriter, r *http.Request, sess *storage.Session) (ok bool, tooLarge bool) {
 	if hdr := strings.TrimSpace(r.Header.Get("X-CSRF-Token")); hdr != "" {
-		return security.ConstantTimeEqual(hdr, sess.CSRFToken)
+		return security.ConstantTimeEqual(hdr, sess.CSRFToken), false
 	}
 	// Limit request body before parsing form/multipart
 	ct := strings.ToLower(r.Header.Get("Content-Type"))
@@ -308,18 +332,31 @@ func (s *Server) validateCSRF(r *http.Request, sess *storage.Session) bool {
 		if s.cfg != nil && s.cfg.MaxVideoBytes > 0 {
 			maxUpload = s.cfg.MaxVideoBytes + (10 << 20)
 		}
-		r.Body = http.MaxBytesReader(nil, r.Body, maxUpload)
+		if rt, err := s.store.LoadRuntimeSettings(r.Context(), s.cfg); err == nil {
+			if rtMax := maxInt64(rt.MaxVideoBytes, rt.MaxFileBytes) + (10 << 20); rtMax > maxUpload {
+				maxUpload = rtMax
+			}
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxUpload)
 		if err := r.ParseMultipartForm(4 << 20); err != nil {
-			return false
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				return false, true
+			}
+			return false, false
 		}
 	} else {
-		r.Body = http.MaxBytesReader(nil, r.Body, 1<<20)
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		if err := r.ParseForm(); err != nil {
-			return false
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				return false, true
+			}
+			return false, false
 		}
 	}
 	tok := strings.TrimSpace(r.FormValue("csrf_token"))
-	return tok != "" && security.ConstantTimeEqual(tok, sess.CSRFToken)
+	return tok != "" && security.ConstantTimeEqual(tok, sess.CSRFToken), false
 }
 
 func (s *Server) handleHealthLive(w http.ResponseWriter, r *http.Request) {

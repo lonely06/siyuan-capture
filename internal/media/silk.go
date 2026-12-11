@@ -83,11 +83,12 @@ type VoiceTranscodeResult struct {
 
 // SilkTranscoder runs embedded silk.wasm inside a constrained pure-Go wazero WebAssembly sandbox.
 type SilkTranscoder struct {
-	mu                 sync.Mutex
-	wasmBytes          []byte
-	maxInputBytes      int
-	maxOutputPCMBytes  int
-	timeout            time.Duration
+	mu                sync.Mutex
+	wasmBytes         []byte
+	compileCache      wazero.CompilationCache
+	maxInputBytes     int
+	maxOutputPCMBytes int
+	timeout           time.Duration
 }
 
 // NewSilkTranscoder verifies the embedded silk.wasm SHA-256 digest and prepares the transcoder.
@@ -99,10 +100,29 @@ func NewSilkTranscoder() (*SilkTranscoder, error) {
 	}
 	return &SilkTranscoder{
 		wasmBytes:         webassets.SilkWasm,
+		compileCache:      wazero.NewCompilationCache(),
 		maxInputBytes:     SilkMaxInputBytes,
 		maxOutputPCMBytes: SilkMaxOutputPCMBytes,
 		timeout:           SilkDecodeTimeout,
 	}, nil
+}
+
+// SetMaxInputBytes overrides the maximum compressed voice input accepted by the sandbox (clamped to [64 KiB, 25 MiB]).
+func (t *SilkTranscoder) SetMaxInputBytes(limit int) {
+	if t == nil || limit <= 0 {
+		return
+	}
+	const minLimit = 64 << 10
+	const maxLimit = 25 << 20
+	if limit < minLimit {
+		limit = minLimit
+	}
+	if limit > maxLimit {
+		limit = maxLimit
+	}
+	t.mu.Lock()
+	t.maxInputBytes = limit
+	t.mu.Unlock()
 }
 
 // IsSilkHeader detects standard Tencent/WeChat SILK_V3 headers (both raw "#!SILK_V3" and WeChat "\x02#!SILK_V3").
@@ -186,16 +206,16 @@ func (t *SilkTranscoder) DecodeSilkToWAV(ctx context.Context, silkBytes []byte) 
 	if len(silkBytes) == 0 {
 		return nil, 0, errors.New("empty SILK input")
 	}
-	if len(silkBytes) > t.maxInputBytes {
-		return nil, 0, fmt.Errorf("SILK input %d bytes exceeds limit %d", len(silkBytes), t.maxInputBytes)
-	}
 	if !IsSilkHeader(silkBytes) {
 		return nil, 0, errors.New("input is not SILK_V3 format")
 	}
-
 	// Serialize sandbox runs so concurrent voice messages never stack multiple 32 MiB Wasm heaps.
 	t.mu.Lock()
 	defer t.mu.Unlock()
+
+	if len(silkBytes) > t.maxInputBytes {
+		return nil, 0, fmt.Errorf("SILK input %d bytes exceeds limit %d", len(silkBytes), t.maxInputBytes)
+	}
 
 	runCtx, cancel := context.WithTimeout(ctx, t.timeout)
 	defer cancel()
@@ -203,6 +223,9 @@ func (t *SilkTranscoder) DecodeSilkToWAV(ctx context.Context, silkBytes []byte) 
 	rCfg := wazero.NewRuntimeConfig().
 		WithMemoryLimitPages(SilkMaxMemoryPages).
 		WithCloseOnContextDone(true)
+	if t.compileCache != nil {
+		rCfg = rCfg.WithCompilationCache(t.compileCache)
+	}
 
 	rt := wazero.NewRuntimeWithConfig(runCtx, rCfg)
 	defer func() { _ = rt.Close(context.Background()) }()
@@ -222,7 +245,6 @@ func (t *SilkTranscoder) DecodeSilkToWAV(ctx context.Context, silkBytes []byte) 
 	if err != nil {
 		return nil, 0, fmt.Errorf("instantiate silk.wasm: %w", err)
 	}
-	state.silkMod = silkMod
 
 	// Run Emscripten static constructors (y) which register silk_decode and memory_view types.
 	ctorFn := silkMod.ExportedFunction("y")
@@ -243,9 +265,8 @@ func (t *SilkTranscoder) DecodeSilkToWAV(ctx context.Context, silkBytes []byte) 
 	}
 
 	mallocFn := silkMod.ExportedFunction("A")
-	freeFn := silkMod.ExportedFunction("B")
 	invokeFn := trampMod.ExportedFunction("invoke")
-	if mallocFn == nil || freeFn == nil || invokeFn == nil {
+	if mallocFn == nil || invokeFn == nil {
 		return nil, 0, errors.New("missing required wasm exports")
 	}
 
@@ -256,9 +277,6 @@ func (t *SilkTranscoder) DecodeSilkToWAV(ctx context.Context, silkBytes []byte) 
 		return nil, 0, fmt.Errorf("wasm malloc(%d) failed: %w", allocSize, err)
 	}
 	inputPtr := uint32(resPtr[0])
-	defer func() {
-		_, _ = freeFn.Call(context.Background(), uint64(inputPtr))
-	}()
 
 	mem := silkMod.Memory()
 	if !mem.WriteUint32Le(inputPtr, uint32(len(silkBytes))) ||
@@ -295,7 +313,6 @@ func (t *SilkTranscoder) DecodeSilkToWAV(ctx context.Context, silkBytes []byte) 
 }
 
 type embindState struct {
-	silkMod        api.Module
 	uint8ViewTypes map[uint32]bool
 	decodeInvoker  uint32
 	decodeFn       uint32

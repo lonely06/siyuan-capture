@@ -57,7 +57,7 @@
   <form method="post" action="/capture" enctype="multipart/form-data">
     <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
     <div class="field">
-      <label for="capture_text">内容（支持普通文本、URL 或 /todo /link /doc 指令）</label>
+      <label for="capture_text">内容（支持普通文本、URL 或 /note /diary /todo /link /doc 指令）</label>
       <textarea id="capture_text" name="text" placeholder="记录一条灵感、待办事项或链接……"></textarea>
     </div>
     <div class="grid grid-2">

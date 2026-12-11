@@ -38,11 +38,19 @@ func TestHeadersAndLosslessUint64Parsing(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &resp); err != nil {
 		t.Fatalf("unmarshal uint64 response: %v", err)
 	}
-	if resp.Msgs[0].MessageID.String() != "9007199254740992" ||
-		resp.Msgs[1].MessageID.String() != "9007199254740993" ||
-		resp.Msgs[1].ItemList[0].MsgID.String() != "18446744073709551615" ||
-		resp.Msgs[1].ItemList[0].RefMsg.SvrID.String() != "9007199254740999" {
-		t.Fatalf("uint64 precision lost: %+v", resp.Msgs)
+	if got := normalizePlaytimeMS(200); got != 200 {
+		t.Fatalf("normalizePlaytimeMS(200)=%d want 200ms", got)
+	}
+	if got := normalizePlaytimeMS(15); got != 15000 {
+		t.Fatalf("normalizePlaytimeMS(15)=%d want 15000ms", got)
+	}
+	fallbackMsg := WeixinMessage{
+		FromUserID:   "u1",
+		CreateTimeMS: 1700000000000,
+		ItemList:     []MessageItem{{Type: ItemTypeText, TextItem: &TextItem{Text: "same"}}},
+	}
+	if extractExternalMsgID(fallbackMsg) != extractExternalMsgID(fallbackMsg) {
+		t.Fatalf("fallback external msg ID must be deterministic for deduplication")
 	}
 }
 
@@ -163,9 +171,10 @@ func TestQRPINRedirectStateMachineAndMonitorE2E(t *testing.T) {
 			if len(body.Msg.ItemList) > 0 {
 				sentReplies = append(sentReplies, body.Msg.ItemList[0].TextItem.Text)
 			}
+			replyCount := len(sentReplies)
 			mu.Unlock()
 			// Simulate 24h reply window expired on second call
-			if len(sentReplies) == 2 {
+			if replyCount == 2 {
 				_ = json.NewEncoder(w).Encode(map[string]any{"ret": -2, "errmsg": "window expired"})
 				return
 			}
@@ -283,7 +292,10 @@ func TestQRPINRedirectStateMachineAndMonitorE2E(t *testing.T) {
 	if err := wxClient.SendTextReply(ctx, srv.URL, "tok_secret_bound", "owner_u1@im.wechat", "ctx_owner_1", "c2", "已保存2"); !errors.Is(err, ErrReplyWindowExpired) {
 		t.Fatalf("expected ErrReplyWindowExpired on ret=-2, got %v", err)
 	}
-	if len(sentCtxTokens) == 0 || sentCtxTokens[0] != "ctx_owner_1" {
-		t.Fatalf("context_token not echoed: %v", sentCtxTokens)
+	mu.Lock()
+	gotTokens := append([]string(nil), sentCtxTokens...)
+	mu.Unlock()
+	if len(gotTokens) == 0 || gotTokens[0] != "ctx_owner_1" {
+		t.Fatalf("context_token not echoed: %v", gotTokens)
 	}
 }

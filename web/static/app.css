@@ -13,6 +13,8 @@
   --warn: #b45309;
   --warn-bg: #fef3c7;
   --err: #b91c1c;
+  --err-btn: #b91c1c;
+  --err-hover: #991b1b;
   --err-bg: #fee2e2;
   --shadow: 0 2px 10px rgba(15, 118, 110, 0.06);
   --radius: 12px;
@@ -34,6 +36,8 @@
     --warn: #fbbf24;
     --warn-bg: #3b2a0c;
     --err: #f87171;
+    --err-btn: #dc2626;
+    --err-hover: #b91c1c;
     --err-bg: #3e1717;
     --shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
   }
@@ -198,7 +202,7 @@ label {
   font-weight: 600;
   margin-bottom: 0.3rem;
 }
-input[type="text"], input[type="password"], input[type="url"], input[type="number"], select, textarea {
+input[type="text"], input[type="password"], input[type="url"], input[type="number"], input[type="file"], select, textarea {
   width: 100%;
   padding: 0.6rem 0.75rem;
   border: 1px solid var(--border);
@@ -207,6 +211,10 @@ input[type="text"], input[type="password"], input[type="url"], input[type="numbe
   color: var(--text);
   font: inherit;
   font-size: 0.94rem;
+}
+:is(a, button, input, select, textarea):focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
 }
 textarea { min-height: 92px; resize: vertical; }
 .field { margin-bottom: 0.9rem; }
@@ -238,8 +246,11 @@ textarea { min-height: 92px; resize: vertical; }
 }
 .btn-secondary:hover { background: var(--border); }
 .btn-danger {
-  background: var(--err);
+  background: var(--err-btn);
   color: #ffffff;
+}
+.btn-danger:hover {
+  background: var(--err-hover);
 }
 .btn-sm { padding: 0.32rem 0.65rem; font-size: 0.82rem; }
 .actions { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }

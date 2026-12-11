@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -48,6 +49,7 @@ type StagedFile struct {
 
 // Stager downloads, decrypts, optionally transcodes (SILK->WAV), and safely stores media in /data/staging/.
 type Stager struct {
+	mu              sync.Mutex
 	stagingDir      string
 	maxStagingBytes int64
 	httpClient      *http.Client
@@ -84,9 +86,16 @@ func NewTestStager(stagingDir string, maxStagingBytes int64, silk *SilkTranscode
 	}
 }
 
-// StagingDir returns the configured staging directory path.
-func (s *Stager) StagingDir() string {
-	return s.stagingDir
+// RemoveStagedFile safely removes a staged file inside stagingDir (e.g. rolling back duplicate/failed ingests).
+func (s *Stager) RemoveStagedFile(storedFilename string) {
+	if s == nil || strings.TrimSpace(storedFilename) == "" {
+		return
+	}
+	full, err := s.ResolveStagedPath(storedFilename)
+	if err != nil {
+		return
+	}
+	_ = os.Remove(full)
 }
 
 // CurrentUsageBytes sums file sizes inside /data/staging/.
@@ -175,58 +184,14 @@ func (s *Stager) StageFromURL(ctx context.Context, req StageRequest) (*StagedFil
 		return nil, fmt.Errorf("media MD5 mismatch: got %s, expected %s", md5Hex, req.ExpectedMD5)
 	}
 
-	// Re-check disk quota after write
-	if s.maxStagingBytes > 0 && usage+written > s.maxStagingBytes {
-		_ = os.Remove(tmpPath)
-		return nil, fmt.Errorf("%w (%d+%d > %d)", ErrStagingQuotaExceeded, usage, written, s.maxStagingBytes)
-	}
-
-	// Voice special handling (Plan 3B): wazero SILK -> 24kHz 16-bit WAV sandbox transcode with fallback!
+	// Re-check disk quota atomically under lock before finalizing (prevents concurrent TOCTOU over-allocation).
 	if req.Kind == "voice" {
 		rawVoice, readErr := os.ReadFile(tmpPath)
 		_ = os.Remove(tmpPath)
 		if readErr != nil {
 			return nil, fmt.Errorf("read staged voice: %w", readErr)
 		}
-		var result VoiceTranscodeResult
-		if s.silk != nil {
-			result = s.silk.ProcessVoice(ctx, rawVoice)
-		} else {
-			result = VoiceTranscodeResult{
-				Data:           rawVoice,
-				Extension:      ".silk",
-				MimeType:       "application/octet-stream",
-				Status:         "fallback_silk",
-				FallbackReason: "silk transcoder unavailable",
-			}
-		}
-		finalName := uuid + result.Extension
-		finalPath := filepath.Join(s.stagingDir, finalName)
-		if err := os.WriteFile(finalPath, result.Data, 0o600); err != nil {
-			return nil, fmt.Errorf("write voice output: %w", err)
-		}
-		sum := sha256.Sum256(result.Data)
-		dur := req.DurationMS
-		if dur <= 0 && result.DurationMS > 0 {
-			dur = result.DurationMS
-		}
-		origName := SanitizeFilename(req.OriginalName, result.Extension)
-		if origName == "" {
-			origName = "voice-" + uuid[:8] + result.Extension
-		} else if !strings.HasSuffix(strings.ToLower(origName), result.Extension) {
-			origName = strings.TrimSuffix(origName, filepath.Ext(origName)) + result.Extension
-		}
-		return &StagedFile{
-			OriginalName:    origName,
-			StoredFilename:  finalName,
-			MimeType:        result.MimeType,
-			SizeBytes:       int64(len(result.Data)),
-			SHA256:          hex.EncodeToString(sum[:]),
-			DurationMS:      dur,
-			Transcript:      strings.TrimSpace(req.Transcript),
-			TranscodeStatus: result.Status,
-			FallbackReason:  result.FallbackReason,
-		}, nil
+		return s.stageVoicePayload(ctx, uuid, req.OriginalName, rawVoice, req.DurationMS, req.Transcript)
 	}
 
 	// Read first 512 bytes for safe MIME/extension detection
@@ -234,11 +199,27 @@ func (s *Stager) StageFromURL(ctx context.Context, req StageRequest) (*StagedFil
 	ext, mime := detectKindExtAndMime(req.Kind, req.OriginalName, header)
 	finalName := uuid + ext
 	finalPath := filepath.Join(s.stagingDir, finalName)
+
+	s.mu.Lock()
+	curUsage, usageErr := s.CurrentUsageBytes()
+	if usageErr != nil {
+		s.mu.Unlock()
+		_ = os.Remove(tmpPath)
+		return nil, fmt.Errorf("measure staging usage: %w", usageErr)
+	}
+	// tmpPath is already inside stagingDir so curUsage includes its bytes; reject only if total exceeds cap.
+	if s.maxStagingBytes > 0 && curUsage > s.maxStagingBytes {
+		s.mu.Unlock()
+		_ = os.Remove(tmpPath)
+		return nil, fmt.Errorf("%w (%d > %d)", ErrStagingQuotaExceeded, curUsage, s.maxStagingBytes)
+	}
 	if err := os.Rename(tmpPath, finalPath); err != nil {
+		s.mu.Unlock()
 		_ = os.Remove(tmpPath)
 		return nil, fmt.Errorf("finalize staged file: %w", err)
 	}
 	_ = os.Chmod(finalPath, 0o600)
+	s.mu.Unlock()
 
 	origName := SanitizeFilename(req.OriginalName, ext)
 	if origName == "" {
@@ -257,25 +238,88 @@ func (s *Stager) StageFromURL(ctx context.Context, req StageRequest) (*StagedFil
 	}, nil
 }
 
+func (s *Stager) stageVoicePayload(ctx context.Context, uuid, rawOrigName string, rawVoice []byte, durationMS int, transcript string) (*StagedFile, error) {
+	var result VoiceTranscodeResult
+	if s.silk != nil {
+		result = s.silk.ProcessVoice(ctx, rawVoice)
+	} else if ext, mime, ok := DetectAudioFormat(rawVoice); ok {
+		result = VoiceTranscodeResult{
+			Data:      rawVoice,
+			Extension: ext,
+			MimeType:  mime,
+			Status:    "passthrough",
+		}
+	} else {
+		result = VoiceTranscodeResult{
+			Data:           rawVoice,
+			Extension:      ".silk",
+			MimeType:       "application/octet-stream",
+			Status:         "fallback_silk",
+			FallbackReason: "silk transcoder unavailable",
+		}
+	}
+
+	finalName := uuid + result.Extension
+	finalPath := filepath.Join(s.stagingDir, finalName)
+
+	// Re-check disk quota AFTER WAV expansion under lock so expanded PCM/WAV cannot bypass maxStagingBytes.
+	s.mu.Lock()
+	usage, err := s.CurrentUsageBytes()
+	if err != nil {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("measure staging usage: %w", err)
+	}
+	if s.maxStagingBytes > 0 && usage+int64(len(result.Data)) > s.maxStagingBytes {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("%w (%d+%d > %d)", ErrStagingQuotaExceeded, usage, len(result.Data), s.maxStagingBytes)
+	}
+	if err := os.WriteFile(finalPath, result.Data, 0o600); err != nil {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("write voice output: %w", err)
+	}
+	s.mu.Unlock()
+
+	sum := sha256.Sum256(result.Data)
+	dur := durationMS
+	if dur <= 0 && result.DurationMS > 0 {
+		dur = result.DurationMS
+	}
+	origName := SanitizeFilename(rawOrigName, result.Extension)
+	if origName == "" {
+		origName = "voice-" + uuid[:8] + result.Extension
+	} else if !strings.HasSuffix(strings.ToLower(origName), result.Extension) {
+		origName = strings.TrimSuffix(origName, filepath.Ext(origName)) + result.Extension
+	}
+	return &StagedFile{
+		OriginalName:    origName,
+		StoredFilename:  finalName,
+		MimeType:        result.MimeType,
+		SizeBytes:       int64(len(result.Data)),
+		SHA256:          hex.EncodeToString(sum[:]),
+		DurationMS:      dur,
+		Transcript:      strings.TrimSpace(transcript),
+		TranscodeStatus: result.Status,
+		FallbackReason:  result.FallbackReason,
+	}, nil
+}
+
 // StageFromBytes stages local/in-memory bytes (e.g. from web upload) safely under /data/staging/.
-func (s *Stager) StageFromBytes(kind, origName string, data []byte, maxBytes int64) (*StagedFile, error) {
+// Audio uploads (kind == "voice") also go through SILK transcode / standard-audio passthrough handling.
+func (s *Stager) StageFromBytes(ctx context.Context, kind, origName string, data []byte, maxBytes int64) (*StagedFile, error) {
 	if maxBytes > 0 && int64(len(data)) > maxBytes {
 		return nil, ErrPayloadTooLarge
 	}
 	if err := os.MkdirAll(s.stagingDir, 0o700); err != nil {
 		return nil, err
 	}
-	usage, err := s.CurrentUsageBytes()
-	if err != nil {
-		return nil, err
-	}
-	if s.maxStagingBytes > 0 && usage+int64(len(data)) > s.maxStagingBytes {
-		return nil, ErrStagingQuotaExceeded
-	}
 	uuid, err := security.NewUUID()
 	if err != nil {
 		return nil, err
 	}
+	if kind == "voice" {
+		return s.stageVoicePayload(ctx, uuid, origName, data, 0, "")
+	}
+
 	header := data
 	if len(header) > 512 {
 		header = header[:512]
@@ -283,9 +327,23 @@ func (s *Stager) StageFromBytes(kind, origName string, data []byte, maxBytes int
 	ext, mime := detectKindExtAndMime(kind, origName, header)
 	finalName := uuid + ext
 	finalPath := filepath.Join(s.stagingDir, finalName)
-	if err := os.WriteFile(finalPath, data, 0o600); err != nil {
+
+	s.mu.Lock()
+	usage, err := s.CurrentUsageBytes()
+	if err != nil {
+		s.mu.Unlock()
 		return nil, err
 	}
+	if s.maxStagingBytes > 0 && usage+int64(len(data)) > s.maxStagingBytes {
+		s.mu.Unlock()
+		return nil, ErrStagingQuotaExceeded
+	}
+	if err := os.WriteFile(finalPath, data, 0o600); err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	s.mu.Unlock()
+
 	sum := sha256.Sum256(data)
 	cleanOrig := SanitizeFilename(origName, ext)
 	if cleanOrig == "" {

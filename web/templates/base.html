@@ -20,11 +20,11 @@
           <span class="brand-sub">siyuan-capture · 随处记录，归于思源</span>
         </span>
       </a>
-      <nav class="nav">
-        <a href="/" class="{{if eq .ActiveNav "dashboard"}}active{{end}}">概览与快记</a>
-        <a href="/channels" class="{{if eq .ActiveNav "channels"}}active{{end}}">渠道管理</a>
-        <a href="/siyuan" class="{{if eq .ActiveNav "siyuan"}}active{{end}}">思源与路由</a>
-        <a href="/queue" class="{{if eq .ActiveNav "queue"}}active{{end}}">队列与维护</a>
+      <nav class="nav" aria-label="主导航">
+        <a href="/" class="{{if eq .ActiveNav "dashboard"}}active{{end}}"{{if eq .ActiveNav "dashboard"}} aria-current="page"{{end}}>概览与快记</a>
+        <a href="/channels" class="{{if eq .ActiveNav "channels"}}active{{end}}"{{if eq .ActiveNav "channels"}} aria-current="page"{{end}}>渠道管理</a>
+        <a href="/siyuan" class="{{if eq .ActiveNav "siyuan"}}active{{end}}"{{if eq .ActiveNav "siyuan"}} aria-current="page"{{end}}>思源与路由</a>
+        <a href="/queue" class="{{if eq .ActiveNav "queue"}}active{{end}}"{{if eq .ActiveNav "queue"}} aria-current="page"{{end}}>队列与维护</a>
         <form method="post" action="/logout" class="inline-form">
           <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
           <button type="submit" class="link-btn">退出</button>
@@ -35,22 +35,22 @@
 
   <main class="container">
     {{if .MustChangePassword}}
-    <div class="alert alert-warn">
+    <div class="alert alert-warn" role="alert">
       <strong>安全提醒：</strong>当前正在使用首次启动生成的一次性引导口令。请尽快前往
       <a href="/queue#security">队列与维护 → 修改管理员密码</a> 设置您的个人密码。
     </div>
     {{end}}
     {{if .WeChatAuthExpired}}
-    <div class="alert alert-err">
+    <div class="alert alert-err" role="alert">
       <strong>微信会话已失效（errcode=-14）：</strong>长轮询已自动熔断停止，请前往
       <a href="/channels">渠道管理</a> 重新扫码绑定微信 ClawBot。
     </div>
     {{end}}
     {{if .FlashOK}}
-    <div class="alert alert-ok">{{.FlashOK}}</div>
+    <div class="alert alert-ok" role="status">{{.FlashOK}}</div>
     {{end}}
     {{if .FlashErr}}
-    <div class="alert alert-err">{{.FlashErr}}</div>
+    <div class="alert alert-err" role="alert">{{.FlashErr}}</div>
     {{end}}
 
     {{block "content" .}}{{end}}

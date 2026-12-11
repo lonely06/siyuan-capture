@@ -15,7 +15,7 @@
 
 ## 核心特性（Phase 1 / MVP 已交付）
 
-- **零 OpenClaw、零 AI 模型、零公网端口转发**：通过腾讯官方 **微信 ClawBot / iLink v3.0.0** HTTPS 协议主动出站长轮询收发消息，无需公网 IP、DDNS、Webhook，亦严禁使用任何高风险微信 PC Hook 或逆向协议。
+- **零 OpenClaw、零 AI 模型、零公网端口转发**：通过腾讯官方 **微信 ClawBot / iLink v3.0.1** HTTPS 协议主动出站长轮询收发消息，无需公网 IP、DDNS、Webhook，亦严禁使用任何高风险微信 PC Hook 或逆向协议。
 - **微信全消息与媒体类型高可靠闭环**：
   - **纯文本与 URL**：发即记，支持轻量斜杠指令（`/note`、`/todo`、`/link`、`/diary`、`/doc`、`/help`、`/status`）；绝不主动抓取外部网页（防 SSRF）。
   - **图片（`image_item`）与普通文件（`file_item`）**：自动兼容现网双格式 AES-128-ECB 密钥解码与配额校验，上传思源 `/assets/` 并保持图文关联。
@@ -27,7 +27,7 @@
   - 严格仅调用公开 API：`/api/system/version`、`/api/system/bootProgress`、`/api/notebook/lsNotebooks`、`/api/filetree/resolveDocPath`、`/api/filetree/createDocByParent`、`/api/asset/upload`、`/api/block/appendBlock`、`/api/attr/getBlockAttrs`。
   - **单事务入队与游标推进 + 确定性块 ID 幂等对账**：发送前预生成 `YYYYMMDDhhmmss-xxxxxxx` 块 ID 并持久化，经内联 Kramdown IAL 单次原子写入；遇超时/崩溃重启通过 `getBlockAttrs` 精确对账，绝不盲目重复追加；微信回复状态与笔记写入状态严格解耦。
 - **极致轻量与安全加固**：
-  - Go 1.24+ `CGO_ENABLED=0` 纯静态单二进制（含内嵌模板、本地 `htmx.min.js`、品牌派生图标与 `silk.wasm`），多阶段构建至 `gcr.io/distroless/static-debian12:nonroot`（无 `/bin/sh`，`read_only: true`，`cap_drop: ["ALL"]`，默认 `1000:1000` 完美对齐 `b3log/siyuan` 与飞牛 NAS `fnOS` 权限）。
+  - Go 1.26 `CGO_ENABLED=0` 纯静态单二进制（含内嵌模板、本地 `htmx.min.js`、品牌派生图标与 `silk.wasm`），多阶段构建至 `gcr.io/distroless/static-debian12:nonroot`（无 `/bin/sh`，`read_only: true`，`cap_drop: ["ALL"]`，默认 `1000:1000` 完美对齐 `b3log/siyuan` 与飞牛 NAS `fnOS` 权限）。
   - SQLite 3 WAL 单写连接 + `VACUUM INTO` 在线一致性快照备份。
 
 ---
@@ -92,7 +92,7 @@ docker exec siyuan-capture /app/siyuan-capture backup
 ## 开发路线（Roadmap）
 
 - [x] **Phase 0**：技术调研、协议源码审计与 PoC 实证
-- [x] **Phase 1 (MVP)**：Go 1.24 静态单二进制、SQLite WAL 原子队列、思源 v3.9+ 公开 API 与确定性块 ID 对账、微信 ClawBot 扫码/PIN/长轮询/全类型媒体（含 `wazero` SILK→WAV 语音沙箱转码与原生转写）、SSR + HTMX 安全后台与 Distroless Docker 部署
+- [x] **Phase 1 (MVP)**：Go 1.26 静态单二进制、SQLite WAL 原子队列、思源 v3.9+ 公开 API 与确定性块 ID 对账、微信 ClawBot 扫码/PIN/长轮询/全类型媒体（含 `wazero` SILK→WAV 语音沙箱转码与原生转写）、SSR + HTMX 安全后台与 Distroless Docker 部署
 - [ ] **Phase 2**：Telegram Bot（独立 SOCKS5/HTTP 代理与 20 MB 拦截）、`/api/v1/capture` 幂等采集 API、移动端 PWA 快记页与 iOS 快捷指令模板
 - [ ] **Phase 3**：定时备份调度、自动化双架构（`linux/amd64` + `linux/arm64`）CI 与漏洞门禁
 

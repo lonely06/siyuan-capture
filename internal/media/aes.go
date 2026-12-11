@@ -83,25 +83,6 @@ func EncryptAES128ECB(plaintext, key []byte) ([]byte, error) {
 	return out, nil
 }
 
-// DecryptAES128ECB decrypts AES-128-ECB + PKCS#7 ciphertext in memory.
-func DecryptAES128ECB(ciphertext, key []byte) ([]byte, error) {
-	if len(key) != 16 {
-		return nil, fmt.Errorf("invalid AES-128 key length %d", len(key))
-	}
-	if len(ciphertext) == 0 || len(ciphertext)%aes.BlockSize != 0 {
-		return nil, fmt.Errorf("invalid AES-128-ECB ciphertext length %d", len(ciphertext))
-	}
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]byte, len(ciphertext))
-	for off := 0; off < len(ciphertext); off += aes.BlockSize {
-		block.Decrypt(out[off:off+aes.BlockSize], ciphertext[off:off+aes.BlockSize])
-	}
-	return unpadPKCS7(out)
-}
-
 // DecryptAES128ECBStream streams AES-128-ECB + PKCS#7 decryption from r to w in bounded RAM (~64 KiB),
 // enforcing maxPlainBytes and computing plaintext SHA-256 and MD5 simultaneously.
 // If key is nil, streams plaintext directly with the same quota and hash calculation.

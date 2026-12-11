@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"log/slog"
 	"net"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -27,6 +28,12 @@ func TestArgon2idPasswordHashing(t *testing.T) {
 	}
 	if _, err := HashPassword("short"); err == nil {
 		t.Fatalf("expected error for <8 char password")
+	}
+	if err := ValidatePasswordHash(hash); err != nil {
+		t.Fatalf("ValidatePasswordHash valid failed: %v", err)
+	}
+	if err := ValidatePasswordHash("truncated_from_unescaped_compose"); err == nil {
+		t.Fatalf("ValidatePasswordHash should reject malformed PHC hash")
 	}
 }
 
@@ -72,6 +79,10 @@ func TestSecretBoxWithAndWithoutMasterKey(t *testing.T) {
 	if _, err := plainBox.Open("setting:siyuan_token", sealed); err == nil {
 		t.Fatalf("expected failure opening encrypted value without master key")
 	}
+	// Malformed nonce length MUST return an error instead of panicking inside cipher.GCM
+	if _, err := encBox.Open("setting:siyuan_token", "enc:v1:AAAA:AAAA"); err == nil {
+		t.Fatalf("expected error on invalid GCM nonce length")
+	}
 }
 
 func TestSSRFValidation(t *testing.T) {
@@ -111,6 +122,26 @@ func TestSSRFValidation(t *testing.T) {
 	if IsBlockedIP(net.ParseIP("1.1.1.1")) {
 		t.Fatalf("public IP 1.1.1.1 should not be blocked")
 	}
+
+	if got, err := ValidateRedirectHost("sz.ilinkai.weixin.qq.com"); err != nil || got != "https://sz.ilinkai.weixin.qq.com" {
+		t.Fatalf("expected valid redirect host, got %q err=%v", got, err)
+	}
+	for _, badRedir := range []string{
+		"http://ilinkai.weixin.qq.com",
+		"ilinkai.weixin.qq.com:8443",
+		"https://ilinkai.weixin.qq.com/evil",
+		"127.0.0.1",
+	} {
+		if _, err := ValidateRedirectHost(badRedir); err == nil {
+			t.Fatalf("expected ValidateRedirectHost to reject %q", badRedir)
+		}
+	}
+}
+
+type secretLogValuer string
+
+func (v secretLogValuer) LogValue() slog.Value {
+	return slog.StringValue("Bearer " + string(v))
 }
 
 func TestLogRedaction(t *testing.T) {
@@ -118,12 +149,15 @@ func TestLogRedaction(t *testing.T) {
 	base := slog.NewJSONHandler(&buf, nil)
 	logger := slog.New(NewRedactingHandler(base))
 
+	secretURL, _ := url.Parse("https://novac2c.cdn.weixin.qq.com/c2c/download?encrypted_query_param=eqp_secret_888")
 	logger.Info("request failed with Bearer super_secret_token and https://api.telegram.org/file/bot123456:ABCDEF_xyz/img.jpg and ?verify_code=654321&qrcode=qrc999",
 		"bot_token", "wx_tok_very_secret",
 		"local_token_list", `["tokA","tokB"]`,
 		"context_token", "ctx_secret_123",
 		"Authorization", "Token siyuan_admin_secret",
 		"body", `{"local_token_list":["t1","t2"],"context_token":"ctx_inline"}`,
+		"lazy", secretLogValuer("lazy_valuer_secret_777"),
+		"cdn_url", secretURL,
 	)
 
 	out := buf.String()
@@ -138,6 +172,8 @@ func TestLogRedaction(t *testing.T) {
 		"siyuan_admin_secret",
 		"ctx_inline",
 		`"t1"`,
+		"lazy_valuer_secret_777",
+		"eqp_secret_888",
 	} {
 		if strings.Contains(out, leaked) {
 			t.Fatalf("sensitive string %q leaked in log output: %s", leaked, out)

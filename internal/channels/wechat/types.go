@@ -19,7 +19,7 @@ const (
 	ReplyWindowExpiredCode = -2
 )
 
-// Message item types documented in Tencent/openclaw-weixin v3.0.0.
+// Message item types documented in Tencent/openclaw-weixin v3.0.1.
 const (
 	ItemTypeText  = 1
 	ItemTypeImage = 2

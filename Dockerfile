@@ -10,7 +10,9 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
 
-COPY . .
+COPY cmd ./cmd
+COPY internal ./internal
+COPY web ./web
 
 ARG TARGETOS
 ARG TARGETARCH
@@ -24,6 +26,8 @@ FROM gcr.io/distroless/static-debian12:nonroot
 
 LABEL org.opencontainers.image.title="siyuan-capture" \
       org.opencontainers.image.description="Lightweight self-hosted multi-channel capture service for SiYuan Note" \
+      org.opencontainers.image.version="0.1.0" \
+      org.opencontainers.image.source="https://github.com/lonely06/siyuan-capture" \
       org.opencontainers.image.licenses="MIT"
 
 WORKDIR /app

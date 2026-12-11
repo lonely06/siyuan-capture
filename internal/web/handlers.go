@@ -60,26 +60,37 @@ func (s *Server) buildBaseData(r *http.Request, sess *storage.Session, title, na
 
 // --- Auth Handlers ---
 
+func (s *Server) renderLoginPage(w http.ResponseWriter, status int, errMsg string) {
+	var buf bytes.Buffer
+	if err := s.loginTmpl.Execute(&buf, map[string]any{"Error": errMsg}); err != nil {
+		s.logger.Error("render login template failed", "err", err)
+		http.Error(w, "internal template error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if status != http.StatusOK {
+		w.WriteHeader(status)
+	}
+	_, _ = buf.WriteTo(w)
+}
+
 func (s *Server) handleLoginGet(w http.ResponseWriter, r *http.Request) {
 	if s.currentSession(r) != nil {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
-	var buf bytes.Buffer
-	_ = s.loginTmpl.Execute(&buf, map[string]any{"Error": r.URL.Query().Get("err")})
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = buf.WriteTo(w)
+	s.renderLoginPage(w, http.StatusOK, r.URL.Query().Get("err"))
 }
 
 func (s *Server) handleLoginPost(w http.ResponseWriter, r *http.Request) {
+	if err := s.validateOrigin(r); err != nil {
+		http.Error(w, "Forbidden: "+err.Error(), http.StatusForbidden)
+		return
+	}
 	ip := clientIP(r)
 	if !s.limiter.Allow(ip) {
 		_ = s.store.AddAuditEvent(r.Context(), "admin_login_rate_limited", "web", security.ShortHash(ip), "too many failed attempts")
-		w.WriteHeader(http.StatusTooManyRequests)
-		var buf bytes.Buffer
-		_ = s.loginTmpl.Execute(&buf, map[string]any{"Error": "登录失败次数过多，请 5 分钟后再试"})
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = buf.WriteTo(w)
+		s.renderLoginPage(w, http.StatusTooManyRequests, "登录失败次数过多，请 5 分钟后再试")
 		return
 	}
 
@@ -95,11 +106,7 @@ func (s *Server) handleLoginPost(w http.ResponseWriter, r *http.Request) {
 	if err != nil || username != admin.Username {
 		s.limiter.RecordFailure(ip)
 		_ = s.store.AddAuditEvent(r.Context(), "admin_login_failed", "web", security.ShortHash(ip), "invalid username")
-		w.WriteHeader(http.StatusUnauthorized)
-		var buf bytes.Buffer
-		_ = s.loginTmpl.Execute(&buf, map[string]any{"Error": "账号或密码不正确"})
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = buf.WriteTo(w)
+		s.renderLoginPage(w, http.StatusUnauthorized, "账号或密码不正确")
 		return
 	}
 
@@ -107,11 +114,7 @@ func (s *Server) handleLoginPost(w http.ResponseWriter, r *http.Request) {
 	if vErr != nil || !ok {
 		s.limiter.RecordFailure(ip)
 		_ = s.store.AddAuditEvent(r.Context(), "admin_login_failed", "web", security.ShortHash(ip), "invalid password")
-		w.WriteHeader(http.StatusUnauthorized)
-		var buf bytes.Buffer
-		_ = s.loginTmpl.Execute(&buf, map[string]any{"Error": "账号或密码不正确"})
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = buf.WriteTo(w)
+		s.renderLoginPage(w, http.StatusUnauthorized, "账号或密码不正确")
 		return
 	}
 
@@ -137,16 +140,24 @@ func (s *Server) handleLoginPost(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleLogoutPost(w http.ResponseWriter, r *http.Request, sess *storage.Session) {
 	_ = s.store.DeleteSession(r.Context(), sess.ID)
-	for _, name := range []string{cookieNameHost, cookieNamePlain} {
-		http.SetCookie(w, &http.Cookie{
-			Name:     name,
-			Value:    "",
-			Path:     "/",
-			HttpOnly: true,
-			SameSite: http.SameSiteStrictMode,
-			MaxAge:   -1,
-		})
-	}
+	// Per RFC 6265bis, deleting a __Host- cookie requires Secure=true; otherwise browsers ignore the Set-Cookie header.
+	http.SetCookie(w, &http.Cookie{
+		Name:     cookieNameHost,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   -1,
+	})
+	http.SetCookie(w, &http.Cookie{
+		Name:     cookieNamePlain,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   -1,
+	})
 	http.Redirect(w, r, "/login", http.StatusSeeOther)
 }
 
@@ -174,33 +185,42 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, sess *s
 
 func (s *Server) handleQuickCapture(w http.ResponseWriter, r *http.Request, sess *storage.Session) {
 	ctx := r.Context()
+	if s.cfg != nil && s.cfg.MaxPendingQueue > 0 {
+		if pending, err := s.store.CountPendingQueue(ctx); err == nil && pending >= s.cfg.MaxPendingQueue {
+			redirectWithFlash(w, r, "/", "", fmt.Sprintf("待处理队列已达上限（%d/%d），请等待思源恢复或先在队列页处理积压任务", pending, s.cfg.MaxPendingQueue))
+			return
+		}
+	}
+
 	rt, _ := s.store.LoadRuntimeSettings(ctx, s.cfg)
 	rawText := strings.TrimSpace(r.FormValue("text"))
 	routeChoice := strings.TrimSpace(r.FormValue("route"))
+	if !isAllowedRouteChoice(routeChoice) {
+		redirectWithFlash(w, r, "/", "", "无效的目标路由选项")
+		return
+	}
 
 	var attachments []storage.Attachment
 	if r.MultipartForm != nil {
 		if files := r.MultipartForm.File["file"]; len(files) > 0 && files[0].Size > 0 {
 			fh := files[0]
+			kind := classifyUploadKind(fh.Filename)
+			maxBytes := s.uploadLimitForKind(rt, kind)
+
 			f, err := fh.Open()
 			if err != nil {
-				redirectWithFlash(w, r, "/", "", "读取上传附件失败: "+err.Error())
+				redirectWithFlash(w, r, "/", "", "读取上传附件失败: "+security.RedactString(err.Error()))
 				return
-			}
-			maxBytes := rt.MaxFileBytes
-			if maxBytes <= 0 {
-				maxBytes = 25 << 20
 			}
 			data, readErr := io.ReadAll(io.LimitReader(f, maxBytes+1))
 			_ = f.Close()
 			if readErr != nil || int64(len(data)) > maxBytes {
-				redirectWithFlash(w, r, "/", "", "上传附件读取失败或超过单文件大小上限")
+				redirectWithFlash(w, r, "/", "", fmt.Sprintf("上传附件读取失败或超过当前类型大小上限（%.0f MiB）", float64(maxBytes)/(1<<20)))
 				return
 			}
-			kind := classifyUploadKind(fh.Filename)
-			staged, stErr := s.stager.StageFromBytes(kind, fh.Filename, data, maxBytes)
+			staged, stErr := s.stager.StageFromBytes(ctx, kind, fh.Filename, data, maxBytes)
 			if stErr != nil {
-				redirectWithFlash(w, r, "/", "", "暂存附件失败: "+stErr.Error())
+				redirectWithFlash(w, r, "/", "", "暂存附件失败: "+security.RedactString(stErr.Error()))
 				return
 			}
 			attachments = append(attachments, storage.Attachment{
@@ -210,6 +230,7 @@ func (s *Server) handleQuickCapture(w http.ResponseWriter, r *http.Request, sess
 				MimeType:        staged.MimeType,
 				SizeBytes:       staged.SizeBytes,
 				SHA256:          staged.SHA256,
+				DurationMS:      staged.DurationMS,
 				TranscodeStatus: staged.TranscodeStatus,
 			})
 		}
@@ -251,7 +272,10 @@ func (s *Server) handleQuickCapture(w http.ResponseWriter, r *http.Request, sess
 		CreatedAt:     time.Now().UTC(),
 	}, attachments)
 	if err != nil {
-		redirectWithFlash(w, r, "/", "", "入队失败: "+err.Error())
+		for _, att := range attachments {
+			s.stager.RemoveStagedFile(att.StoredFilename)
+		}
+		redirectWithFlash(w, r, "/", "", "入队失败: "+security.RedactString(err.Error()))
 		return
 	}
 	s.worker.Wake()
@@ -291,10 +315,19 @@ func (s *Server) handleWeChatQRPanel(w http.ResponseWriter, r *http.Request, ses
 		snap = s.wxBinder.Snapshot()
 	}
 	var buf bytes.Buffer
-	_ = s.partials.ExecuteTemplate(&buf, "wechat_qr_panel", map[string]any{
+	if err := s.partials.ExecuteTemplate(&buf, "wechat_qr_panel", map[string]any{
 		"BindSnap":  snap,
 		"CSRFToken": sess.CSRFToken,
-	})
+	}); err != nil {
+		s.logger.Error("render wechat qr partial failed", "err", err)
+		http.Error(w, "internal template error", http.StatusInternalServerError)
+		return
+	}
+	// Refresh full /channels page automatically once HTMX polling observes binding confirmation
+	// so the left status card and sender whitelist card appear without manual reload.
+	if r.Header.Get("HX-Request") == "true" && snap.State == wechat.BindStateConfirmed {
+		w.Header().Set("HX-Refresh", "true")
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = buf.WriteTo(w)
 }
@@ -358,7 +391,7 @@ func (s *Server) handleWeChatWhitelist(w http.ResponseWriter, r *http.Request, s
 		}
 	}
 	if err := s.store.UpdateWeChatWhitelist(r.Context(), acc.AccountID, senders); err != nil {
-		redirectWithFlash(w, r, "/channels", "", "更新白名单失败: "+err.Error())
+		redirectWithFlash(w, r, "/channels", "", "更新白名单失败: "+security.RedactString(err.Error()))
 		return
 	}
 	_ = s.store.AddAuditEvent(r.Context(), "wechat_whitelist_updated", "wechat", "admin", fmt.Sprintf("count=%d", len(senders)))
@@ -403,7 +436,7 @@ func (s *Server) handleSiYuanSave(w http.ResponseWriter, r *http.Request, sess *
 	ctx := r.Context()
 	rt, err := s.store.LoadRuntimeSettings(ctx, s.cfg)
 	if err != nil {
-		redirectWithFlash(w, r, "/siyuan", "", "加载配置失败: "+err.Error())
+		redirectWithFlash(w, r, "/siyuan", "", "加载配置失败: "+security.RedactString(err.Error()))
 		return
 	}
 
@@ -415,7 +448,11 @@ func (s *Server) handleSiYuanSave(w http.ResponseWriter, r *http.Request, sess *
 		updateToken = true
 	}
 
+	prevNotebookID := rt.NotebookID
 	rt.NotebookID = strings.TrimSpace(r.FormValue("notebook_id"))
+	if rt.NotebookID == "" || rt.NotebookID != prevNotebookID {
+		rt.NotebookName = ""
+	}
 	if tz := strings.TrimSpace(r.FormValue("timezone")); tz != "" {
 		if _, tzErr := time.LoadLocation(tz); tzErr != nil {
 			redirectWithFlash(w, r, "/siyuan", "", "无效时区: "+tz)
@@ -441,13 +478,28 @@ func (s *Server) handleSiYuanSave(w http.ResponseWriter, r *http.Request, sess *
 	if v := strings.TrimSpace(r.FormValue("articles_subpath")); v != "" {
 		rt.ArticlesSubPath = v
 	}
-	if n, err := strconv.Atoi(strings.TrimSpace(r.FormValue("long_text_threshold"))); err == nil && n >= 100 && n <= 20000 {
+	if raw := strings.TrimSpace(r.FormValue("long_text_threshold")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 100 || n > 20000 {
+			redirectWithFlash(w, r, "/siyuan", "", "长文自动建档阈值必须在 100 ~ 20000 字符之间")
+			return
+		}
 		rt.LongTextThreshold = n
 	}
-	if mb, err := strconv.ParseInt(strings.TrimSpace(r.FormValue("max_file_mb")), 10, 64); err == nil && mb >= 1 && mb <= 100 {
+	if raw := strings.TrimSpace(r.FormValue("max_file_mb")); raw != "" {
+		mb, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || mb < 1 || mb > 100 {
+			redirectWithFlash(w, r, "/siyuan", "", "单文件/图片上限必须在 1 ~ 100 MiB 之间")
+			return
+		}
 		rt.MaxFileBytes = mb << 20
 	}
-	if mb, err := strconv.ParseInt(strings.TrimSpace(r.FormValue("max_video_mb")), 10, 64); err == nil && mb >= 1 && mb <= 200 {
+	if raw := strings.TrimSpace(r.FormValue("max_video_mb")); raw != "" {
+		mb, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || mb < 1 || mb > 200 {
+			redirectWithFlash(w, r, "/siyuan", "", "单视频上限必须在 1 ~ 200 MiB 之间")
+			return
+		}
 		rt.MaxVideoBytes = mb << 20
 	}
 	rt.AutoCreateDocs = r.FormValue("auto_create_docs") == "1"
@@ -468,7 +520,7 @@ func (s *Server) handleSiYuanSave(w http.ResponseWriter, r *http.Request, sess *
 	}
 
 	if err := s.store.SaveRuntimeSettings(ctx, rt, updateToken, rt.SiYuanTokenFromEnv); err != nil {
-		redirectWithFlash(w, r, "/siyuan", "", "保存配置失败: "+err.Error())
+		redirectWithFlash(w, r, "/siyuan", "", "保存配置失败: "+security.RedactString(err.Error()))
 		return
 	}
 	_ = s.store.AddAuditEvent(ctx, "siyuan_settings_updated", "siyuan", "admin",
@@ -548,8 +600,13 @@ func (s *Server) handleQueuePage(w http.ResponseWriter, r *http.Request, sess *s
 
 func (s *Server) handleQueueRetry(w http.ResponseWriter, r *http.Request, sess *storage.Session) {
 	id := r.PathValue("id")
-	if err := s.store.ManualRetryMessage(r.Context(), id, false); err != nil {
-		redirectWithFlash(w, r, "/queue", "", "重试失败: "+err.Error())
+	ok, err := s.store.ManualRetryMessage(r.Context(), id)
+	if err != nil {
+		redirectWithFlash(w, r, "/queue", "", "重试失败: "+security.RedactString(err.Error()))
+		return
+	}
+	if !ok {
+		redirectWithFlash(w, r, "/queue", "", "该记录当前状态不可重试（可能已完成或正在处理）")
 		return
 	}
 	_ = s.store.AddAuditEvent(r.Context(), "message_manual_retry", "queue", "admin", "msg_id="+id)
@@ -561,7 +618,7 @@ func (s *Server) handleQueueReconcile(w http.ResponseWriter, r *http.Request, se
 	id := r.PathValue("id")
 	summary, err := s.worker.ReconcileMessageNow(r.Context(), id)
 	if err != nil {
-		redirectWithFlash(w, r, "/queue?status=uncertain", "", err.Error())
+		redirectWithFlash(w, r, "/queue?status=uncertain", "", security.RedactString(err.Error()))
 		return
 	}
 	_ = s.store.AddAuditEvent(r.Context(), "message_reconciled", "queue", "admin", "msg_id="+id)
@@ -570,8 +627,13 @@ func (s *Server) handleQueueReconcile(w http.ResponseWriter, r *http.Request, se
 
 func (s *Server) handleQueueConfirm(w http.ResponseWriter, r *http.Request, sess *storage.Session) {
 	id := r.PathValue("id")
-	if err := s.store.MarkCompleted(r.Context(), id, "", "", "", "✅ 已归档至思源笔记（管理员核对确认）"); err != nil {
-		redirectWithFlash(w, r, "/queue?status=uncertain", "", "操作失败: "+err.Error())
+	ok, err := s.store.ManualConfirmCompleted(r.Context(), id, "✅ 已归档至思源笔记（管理员核对确认）")
+	if err != nil {
+		redirectWithFlash(w, r, "/queue?status=uncertain", "", "操作失败: "+security.RedactString(err.Error()))
+		return
+	}
+	if !ok {
+		redirectWithFlash(w, r, "/queue", "", "该记录状态已变化（可能已自动对账完成），请刷新查看")
 		return
 	}
 	_ = s.store.AddAuditEvent(r.Context(), "uncertain_marked_completed", "queue", "admin", "msg_id="+id)
@@ -581,8 +643,13 @@ func (s *Server) handleQueueConfirm(w http.ResponseWriter, r *http.Request, sess
 
 func (s *Server) handleQueueAbandon(w http.ResponseWriter, r *http.Request, sess *storage.Session) {
 	id := r.PathValue("id")
-	if err := s.store.MarkFailed(r.Context(), id, "管理员人工标记放弃", ""); err != nil {
-		redirectWithFlash(w, r, "/queue?status=uncertain", "", "操作失败: "+err.Error())
+	ok, err := s.store.ManualAbandonMessage(r.Context(), id, "管理员人工标记放弃", "")
+	if err != nil {
+		redirectWithFlash(w, r, "/queue?status=uncertain", "", "操作失败: "+security.RedactString(err.Error()))
+		return
+	}
+	if !ok {
+		redirectWithFlash(w, r, "/queue", "", "该记录状态已变化（可能已自动完成），未执行覆盖")
 		return
 	}
 	_ = s.store.AddAuditEvent(r.Context(), "uncertain_abandoned", "queue", "admin", "msg_id="+id)
@@ -592,7 +659,7 @@ func (s *Server) handleQueueAbandon(w http.ResponseWriter, r *http.Request, sess
 func (s *Server) handleSystemBackup(w http.ResponseWriter, r *http.Request, sess *storage.Session) {
 	path, err := s.store.CreateConsistentBackup(r.Context(), s.cfg.StagingDir(), s.cfg.BackupsDir(), 10)
 	if err != nil {
-		redirectWithFlash(w, r, "/queue#security", "", "生成一致性备份失败: "+err.Error())
+		redirectWithFlash(w, r, "/queue#security", "", "生成一致性备份失败: "+security.RedactString(err.Error()))
 		return
 	}
 	_ = s.store.AddAuditEvent(r.Context(), "backup_created", "system", "admin", "file="+filepath.Base(path))
@@ -633,6 +700,35 @@ func (s *Server) handleSystemPassword(w http.ResponseWriter, r *http.Request, se
 	_ = s.store.DeleteOtherSessions(r.Context(), sess.ID)
 	_ = s.store.AddAuditEvent(r.Context(), "admin_password_changed", "web", "admin", "other sessions revoked")
 	redirectWithFlash(w, r, "/queue#security", "管理员密码已更新，其他历史会话已自动注销", "")
+}
+
+func isAllowedRouteChoice(route string) bool {
+	switch route {
+	case "", "auto", core.RouteDailyInbox, core.RouteTodos, core.RouteBookmarks, core.RouteArticles:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) uploadLimitForKind(rt config.RuntimeSettings, kind string) int64 {
+	switch kind {
+	case storage.MediaVideo:
+		if rt.MaxVideoBytes > 0 {
+			return rt.MaxVideoBytes
+		}
+		return 50 << 20
+	case storage.MediaVoice:
+		if s.cfg != nil && s.cfg.MaxVoiceBytes > 0 {
+			return s.cfg.MaxVoiceBytes
+		}
+		return 5 << 20
+	default:
+		if rt.MaxFileBytes > 0 {
+			return rt.MaxFileBytes
+		}
+		return 25 << 20
+	}
 }
 
 func classifyUploadKind(filename string) string {

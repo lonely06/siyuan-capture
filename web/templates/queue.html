@@ -46,7 +46,7 @@
             <div>{{truncate .ContentText 100}}</div>
             {{range .Attachments}}
               <div class="hint">
-                附件：<code>{{.OriginalName}}</code> ({{.Kind}} · {{.SizeBytes}}B{{if eq .TranscodeStatus "converted_wav"}} · WAV转码{{else if eq .TranscodeStatus "fallback_silk"}} · SILK降级保留{{end}})
+                附件：<code>{{.OriginalName}}</code> ({{.Kind}} · {{formatBytes .SizeBytes}}{{if eq .TranscodeStatus "converted_wav"}} · WAV转码{{else if eq .TranscodeStatus "fallback_silk"}} · SILK降级保留{{end}})
                 {{if .Transcript}}<br>转写：{{truncate .Transcript 50}}{{end}}
               </div>
             {{end}}
@@ -118,15 +118,15 @@
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
       <div class="field">
         <label for="current_password">当前密码</label>
-        <input id="current_password" name="current_password" type="password" required>
+        <input id="current_password" name="current_password" type="password" autocomplete="current-password" required>
       </div>
       <div class="field">
         <label for="new_password">新密码（至少 8 位）</label>
-        <input id="new_password" name="new_password" type="password" minlength="8" required>
+        <input id="new_password" name="new_password" type="password" autocomplete="new-password" minlength="8" required>
       </div>
       <div class="field">
         <label for="confirm_password">确认新密码</label>
-        <input id="confirm_password" name="confirm_password" type="password" minlength="8" required>
+        <input id="confirm_password" name="confirm_password" type="password" autocomplete="new-password" minlength="8" required>
       </div>
       <button type="submit" class="btn">更新管理员密码</button>
     </form>
