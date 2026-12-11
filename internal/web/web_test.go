@@ -67,8 +67,8 @@ func TestWebSecurityAuthCSRFOneWayTokenAndHealth(t *testing.T) {
 	if !strings.Contains(rec.Header().Get("Content-Security-Policy"), "default-src 'self'") {
 		t.Fatalf("missing CSP header: %q", rec.Header().Get("Content-Security-Policy"))
 	}
-	if rec.Header().Get("X-Frame-Options") != "DENY" || rec.Header().Get("X-Content-Type-Options") != "nosniff" {
-		t.Fatalf("missing security headers: %v", rec.Header())
+	if rec.Header().Get("X-Frame-Options") != "DENY" || rec.Header().Get("X-Content-Type-Options") != "nosniff" || rec.Header().Get("Referrer-Policy") != "same-origin" {
+		t.Fatalf("missing or unexpected security headers: %v", rec.Header())
 	}
 
 	// 2. Embedded silk.wasm must NOT be exposed publicly via /static/silk.wasm
@@ -167,6 +167,41 @@ func TestWebSecurityAuthCSRFOneWayTokenAndHealth(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 on cross-origin POST, got %d", rec.Code)
+	}
+
+	// 8b. Origin: null WITHOUT Sec-Fetch-Site: same-origin (e.g. sandboxed iframe) MUST be rejected 403
+	req = httptest.NewRequest(http.MethodPost, "/system/backup", strings.NewReader(url.Values{"csrf_token": {csrfToken}}.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", "null")
+	req.AddCookie(sessCookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on Origin: null without Sec-Fetch-Site: same-origin, got %d", rec.Code)
+	}
+
+	// 8c. Origin: null WITH Sec-Fetch-Site: same-origin + valid CSRF MUST succeed (privacy-mode browser compatibility)
+	req = httptest.NewRequest(http.MethodPost, "/siyuan/save", strings.NewReader(saveForm.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", "null")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.AddCookie(sessCookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 on Origin: null with Sec-Fetch-Site: same-origin, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 8d. Same-origin Origin matching Host + valid CSRF MUST succeed
+	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8090/siyuan/save", strings.NewReader(saveForm.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", "http://127.0.0.1:8090")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.AddCookie(sessCookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 on matching Origin, got %d body=%s", rec.Code, rec.Body.String())
 	}
 
 	// 9. Valid backup request succeeds and writes .tar.gz in backups dir

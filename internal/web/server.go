@@ -211,7 +211,7 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 			"default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Referrer-Policy", "same-origin")
 		next.ServeHTTP(w, r)
 	})
 }
@@ -276,12 +276,19 @@ func (s *Server) currentSession(r *http.Request) *storage.Session {
 }
 
 func (s *Server) validateOrigin(r *http.Request) error {
-	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" {
-		if sfs != "same-origin" && sfs != "none" {
-			return fmt.Errorf("cross-site request blocked (Sec-Fetch-Site=%s)", sfs)
-		}
+	sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
+	if sfs != "" && sfs != "same-origin" && sfs != "none" {
+		return fmt.Errorf("cross-site request blocked (Sec-Fetch-Site=%s)", sfs)
 	}
 	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		if strings.EqualFold(origin, "null") {
+			// Browsers or privacy extensions may send Origin: null on form POSTs;
+			// allow only when the browser explicitly attests Sec-Fetch-Site: same-origin.
+			if sfs == "same-origin" {
+				return nil
+			}
+			return fmt.Errorf("origin mismatch")
+		}
 		u, err := url.Parse(origin)
 		if err != nil || !strings.EqualFold(u.Host, r.Host) {
 			return fmt.Errorf("origin mismatch")

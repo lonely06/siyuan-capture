@@ -15,7 +15,7 @@
 4. **Web 安全与反注入**：
    - 会话 Cookie 强制 `HttpOnly; SameSite=Strict`（HTTPS 下自动启用 `Secure` 与 `__Host-` 前缀）。
    - 所有状态变更接口强制校验会话绑定 **CSRF Token** 及 `Origin` / `Sec-Fetch-Site` 请求头。
-   - 全站下发严格 CSP（`default-src 'self'`）、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`。
+   - 全站下发严格 CSP（`default-src 'self'`）、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: same-origin`（跨站不泄露 `Referer`，同时保证浏览器同源表单正常携带 `Origin`）。
    - 写入思源前转义用户正文中的 Kramdown `{:` 属性伪造、危险 HTML 标签、内联事件与 `javascript:`/`vbscript:`/`data:text/html`/`siyuan://` 伪协议。
 5. **SSRF、恶意媒体与语音解压炸弹防护**：
    - 绝不主动抓取用户消息中的外部 URL。
