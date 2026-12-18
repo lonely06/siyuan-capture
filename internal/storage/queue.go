@@ -204,6 +204,12 @@ SELECT cursor_value FROM channel_cursors WHERE channel = ? AND account_id = ?`, 
 // - write_started=0 -> 'pending'
 // - write_started=1 -> 'uncertain' (must reconcile via SiYuan getBlockAttrs!)
 func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryReport, error) {
+	return s.RecoverProcessingBefore(ctx, time.Time{})
+}
+
+// RecoverProcessingBefore 恢复超过操作和收尾期限的任务；零值用于启动时恢复全部中断任务。
+func (s *Store) RecoverProcessingBefore(ctx context.Context, before time.Time) (RecoveryReport, error) {
+	cutoff := formatOptionalTime(before)
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
@@ -218,7 +224,7 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryReport, error) {
 
 	r1, err := tx.ExecContext(ctx, `
 UPDATE messages SET status = 'pending', updated_at = ?
-WHERE status = 'processing' AND write_started = 0`, now)
+WHERE status = 'processing' AND write_started = 0 AND (? = '' OR updated_at < ?)`, now, cutoff, cutoff)
 	if err != nil {
 		return report, err
 	}
@@ -227,7 +233,7 @@ WHERE status = 'processing' AND write_started = 0`, now)
 
 	r2, err := tx.ExecContext(ctx, `
 UPDATE messages SET status = 'uncertain', updated_at = ?
-WHERE status = 'processing' AND write_started = 1`, now)
+WHERE status = 'processing' AND write_started = 1 AND (? = '' OR updated_at < ?)`, now, cutoff, cutoff)
 	if err != nil {
 		return report, err
 	}
@@ -279,7 +285,17 @@ func (s *Store) ListUncertainMessages(ctx context.Context, limit int) ([]Message
 	if limit <= 0 {
 		limit = 20
 	}
-	return s.queryMessagesBySQL(ctx, `SELECT id FROM messages WHERE status = 'uncertain' ORDER BY updated_at ASC LIMIT ?`, limit)
+	return s.queryMessagesBySQL(ctx, `SELECT id FROM messages WHERE status = 'uncertain' ORDER BY updated_at ASC, id ASC LIMIT ?`, limit)
+}
+
+// DeferUncertainReconcile 将仍无法确定的任务排到下一轮，保留原始诊断。
+func (s *Store) DeferUncertainReconcile(ctx context.Context, msgID string, checkedVersion time.Time) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, err := s.db.ExecContext(ctx, `
+UPDATE messages SET updated_at = ?
+WHERE id = ? AND status = 'uncertain' AND updated_at = ?`, formatTime(time.Now()), msgID, formatTime(checkedVersion))
+	return err
 }
 
 // ListPendingReplies returns messages whose SiYuan write completed (or failed permanently with user-facing notice)
@@ -499,10 +515,28 @@ WHERE id = ?`, replyStatus, security.RedactString(replyErr), now, msgID)
 	return err
 }
 
+// ErrNoRetryPayload 表示原始采集已失败、没有可投递的正文或附件。
+var ErrNoRetryPayload = errors.New("没有可重新投递的内容，请在来源渠道重新发送；原失败记录已保留")
+
 // ManualRetryMessage resets a failed, uncertain, or retrying message to pending so the worker processes it again.
 func (s *Store) ManualRetryMessage(ctx context.Context, msgID string) (bool, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	msg, err := s.GetMessage(ctx, msgID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	switch msg.Status {
+	case StatusFailed, StatusUncertain, StatusRetrying:
+		if !msg.CanRetryDelivery() {
+			return false, ErrNoRetryPayload
+		}
+	default:
+		return false, nil
+	}
 	now := formatTime(time.Now())
 	res, err := s.db.ExecContext(ctx, `
 UPDATE messages

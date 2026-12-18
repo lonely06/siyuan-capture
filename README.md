@@ -77,6 +77,10 @@ docker inspect --format '{{.State.Health.Status}}' siyuan-capture
 docker exec siyuan-capture /app/siyuan-capture backup
 ```
 
+- 备份按 SQLite 快照本身确定未完成附件；快照所需暂存文件缺失时，备份会失败且不会发布不完整归档。思源工作区仍需单独保护；启用外部加密主密钥时，密钥须与归档分开妥善保管。
+- `/health/live` 只检查进程和本地 SQLite，供 Docker 使用。`/health/ready` 检查目标思源笔记本已开启；其中 `wechat_capture_ready` 还要求微信轮询近期确实收到过回应。就绪不等于已验证某条消息投递。
+- 试点转正式时，先在原思源核对未决任务，或为新工作区使用独立的数据库与暂存目录，不要复用旧队列。尚有远端状态或写入在途时不允许切换思源地址/笔记本；同一目的地可以轮换 Token。相同 URL 背后的服务被替换时，应用不能仅凭地址识别新旧工作区，同样应使用独立队列。
+
 ---
 
 ## 安全与隐私边界

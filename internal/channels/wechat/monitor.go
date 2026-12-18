@@ -18,11 +18,11 @@ import (
 
 // MonitorHooks connects the WeChat poller with the core router, worker wakeup, and /status helper.
 type MonitorHooks struct {
-	LoadSettings    func(ctx context.Context) (config.RuntimeSettings, error)
-	RouteText       func(text string, hasMedia bool, longThreshold int) (routeAlias, command, title, cleanText string)
-	FormatStatus    func(ctx context.Context) string
-	FormatHelp      func() string
-	NotifyNewWork   func()
+	LoadSettings  func(ctx context.Context) (config.RuntimeSettings, error)
+	RouteText     func(text string, hasMedia bool, longThreshold int) (routeAlias, command, title, cleanText string)
+	FormatStatus  func(ctx context.Context) string
+	FormatHelp    func() string
+	NotifyNewWork func()
 }
 
 // MonitorState summarizes live WeChat channel health for /health/ready and the Admin UI.
@@ -35,15 +35,23 @@ type MonitorState struct {
 	LastError   string
 }
 
+// IntakeReady 只依据近期已收到的轮询应答；本机等待超时不证明上游可达。
+func (s MonitorState) IntakeReady(now time.Time) bool {
+	// 服务端建议的长轮询时限上限为 120 秒，给正常等待留出余量。
+	age := now.Sub(s.LastPollAt)
+	return s.Running && s.Status == "active" && s.LastError == "" &&
+		!s.LastPollAt.IsZero() && age >= 0 && age <= 3*time.Minute
+}
+
 // Monitor maintains the sole long-polling goroutine for the bound WeChat ClawBot account.
 type Monitor struct {
-	mu       sync.Mutex
-	client   *Client
-	store    *storage.Store
-	stager   *media.Stager
-	baseCfg  *config.Config
-	hooks    MonitorHooks
-	logger   *slog.Logger
+	mu      sync.Mutex
+	client  *Client
+	store   *storage.Store
+	stager  *media.Stager
+	baseCfg *config.Config
+	hooks   MonitorHooks
+	logger  *slog.Logger
 
 	parentCtx context.Context
 	cancelFn  context.CancelFunc
@@ -242,12 +250,8 @@ func (m *Monitor) runLoop(ctx context.Context, cancel context.CancelFunc, initia
 				m.tripCircuitBreaker(acc.AccountID, "微信会话凭据已失效（errcode=-14），已立即熔断停止轮询，请重新扫码绑定")
 				return
 			}
-			// Long-poll client timeout is normal idle heartbeat; immediately poll again with same cursor.
+			// 本机等待超时可以重新轮询，但不能刷新上游已经应答的时间或消除上一轮错误。
 			if errors.Is(err, context.DeadlineExceeded) {
-				m.setState(func(s *MonitorState) {
-					s.LastPollAt = time.Now()
-					s.LastError = ""
-				})
 				backoff = 2 * time.Second
 				continue
 			}
@@ -287,6 +291,9 @@ func (m *Monitor) runLoop(ctx context.Context, cancel context.CancelFunc, initia
 
 		if err := m.processBatch(ctx, *acc, resp.Msgs, resp.GetUpdatesBuf); err != nil {
 			m.logger.Error("wechat process batch failed (cursor NOT advanced)", "err", err)
+			m.setState(func(s *MonitorState) {
+				s.LastError = security.RedactString(err.Error())
+			})
 			select {
 			case <-ctx.Done():
 				return

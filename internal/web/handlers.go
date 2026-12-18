@@ -440,6 +440,7 @@ func (s *Server) handleSiYuanSave(w http.ResponseWriter, r *http.Request, sess *
 		return
 	}
 
+	prevURL := rt.SiYuanURL
 	rt.SiYuanURL = strings.TrimRight(strings.TrimSpace(r.FormValue("siyuan_url")), "/")
 	newTok := strings.TrimSpace(r.FormValue("siyuan_token"))
 	updateToken := false
@@ -450,8 +451,9 @@ func (s *Server) handleSiYuanSave(w http.ResponseWriter, r *http.Request, sess *
 
 	prevNotebookID := rt.NotebookID
 	rt.NotebookID = strings.TrimSpace(r.FormValue("notebook_id"))
-	if rt.NotebookID == "" || rt.NotebookID != prevNotebookID {
+	if rt.NotebookID == "" || rt.NotebookID != prevNotebookID || rt.SiYuanURL != prevURL {
 		rt.NotebookName = ""
+		rt.InboxInitialized = false
 	}
 	if tz := strings.TrimSpace(r.FormValue("timezone")); tz != "" {
 		if _, tzErr := time.LoadLocation(tz); tzErr != nil {
@@ -505,20 +507,7 @@ func (s *Server) handleSiYuanSave(w http.ResponseWriter, r *http.Request, sess *
 	rt.AutoCreateDocs = r.FormValue("auto_create_docs") == "1"
 	rt.RouteMediaToDaily = r.FormValue("route_media_to_daily") == "1"
 
-	// Resolve notebook friendly name if connected
-	if rt.SiYuanURL != "" && rt.NotebookID != "" {
-		if syClient, cErr := s.newSiYuan(rt); cErr == nil {
-			if nbs, nbErr := syClient.ListNotebooks(ctx); nbErr == nil {
-				for _, nb := range nbs {
-					if nb.ID == rt.NotebookID {
-						rt.NotebookName = nb.Name
-						break
-					}
-				}
-			}
-		}
-	}
-
+	// 先原子保存并验证队列边界：拒绝的地址不能收到连接请求或旧 Token。
 	if err := s.store.SaveRuntimeSettings(ctx, rt, updateToken, rt.SiYuanTokenFromEnv); err != nil {
 		redirectWithFlash(w, r, "/siyuan", "", "保存配置失败: "+security.RedactString(err.Error()))
 		return

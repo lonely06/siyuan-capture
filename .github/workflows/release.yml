@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing release tag to build & publish (e.g. v0.1.0 or v0.2.0-rc.1)
+        description: Existing release tag to build & publish under its exact version (e.g. v0.1.0)
         required: true
         type: string
 
@@ -32,6 +32,7 @@ jobs:
       base_version: ${{ steps.meta.outputs.base_version }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
       image_repo: ${{ steps.meta.outputs.image_repo }}
+      commit_sha: ${{ steps.source.outputs.commit_sha }}
     steps:
       - name: Parse and validate release tag
         id: meta
@@ -64,14 +65,22 @@ jobs:
             echo "version=$VERSION"
             echo "base_version=$BASE_VER"
             echo "prerelease=$PRERELEASE"
-            echo "image_repo=ghcr.io/${GITHUB_REPOSITORY,,}"
+            printf 'image_repo=ghcr.io/%s\n' "$(printf '%s' "$GITHUB_REPOSITORY" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
           } >> "$GITHUB_OUTPUT"
 
       - name: Check out tagged commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ steps.meta.outputs.tag }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', steps.meta.outputs.tag) || github.sha }}
           persist-credentials: false
+
+      - name: Record the verified source revision
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          commit_sha="$(git rev-parse --verify 'HEAD^{commit}')"
+          printf 'commit_sha=%s\n' "$commit_sha" >> "$GITHUB_OUTPUT"
 
       - name: Check synchronized version declarations
         shell: bash
@@ -140,10 +149,10 @@ jobs:
       digest: ${{ steps.build.outputs.digest }}
       image_tags: ${{ steps.meta.outputs.tags }}
     steps:
-      - name: Check out tagged commit
+      - name: Check out the verified commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.verify.outputs.tag }}
+          ref: ${{ needs.verify.outputs.commit_sha }}
           persist-credentials: false
 
       - name: Set up Docker Buildx
@@ -160,12 +169,12 @@ jobs:
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
-          images: ghcr.io/${{ github.repository }}
-          tags: |
-            type=semver,pattern={{version}},value=${{ needs.verify.outputs.tag }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ needs.verify.outputs.tag }}
-            type=raw,value=latest,enable=${{ needs.verify.outputs.prerelease == 'false' }}
+          images: ${{ needs.verify.outputs.image_repo }}
+          # 仅发布明确版本，避免旧版本或并发发版覆盖浮动标签。
+          flavor: latest=false
+          tags: type=raw,value=${{ needs.verify.outputs.version }}
           labels: |
+            org.opencontainers.image.revision=${{ needs.verify.outputs.commit_sha }}
             org.opencontainers.image.title=siyuan-capture
             org.opencontainers.image.description=Lightweight self-hosted multi-channel capture service for SiYuan Note
             org.opencontainers.image.licenses=MIT
@@ -213,10 +222,10 @@ jobs:
     env:
       GOTOOLCHAIN: local
     steps:
-      - name: Check out tagged commit
+      - name: Check out the verified commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.verify.outputs.tag }}
+          ref: ${{ needs.verify.outputs.commit_sha }}
           persist-credentials: false
 
       - name: Set up Go
@@ -283,11 +292,10 @@ jobs:
           VERSION: ${{ needs.verify.outputs.version }}
           PRERELEASE: ${{ needs.verify.outputs.prerelease }}
           IMAGE_DIGEST: ${{ needs.docker-publish.outputs.digest }}
-          REPO_LOWER: ${{ github.repository }}
+          IMAGE_BASE: ${{ needs.verify.outputs.image_repo }}
         run: |
           set -euo pipefail
           OUT_DIR="$RUNNER_TEMP/release-assets"
-          IMAGE_BASE="ghcr.io/${REPO_LOWER,,}"
           NOTES_FILE="$RUNNER_TEMP/release-notes.md"
 
           cat > "$NOTES_FILE" <<EOF
@@ -298,6 +306,7 @@ jobs:
           \`\`\`
 
           - **Digest**: \`${IMAGE_DIGEST}\`
+          - **镜像标签**：仅发布明确版本，不更新 \`latest\` 或主次版本浮动标签。
           - **离线导入（如飞牛 NAS fnOS）**：下载下方 \`siyuan-capture_${VERSION}_docker_linux_<arch>.tar.gz\` 后执行：
             \`\`\`bash
             gunzip -c siyuan-capture_${VERSION}_docker_linux_amd64.tar.gz | docker load
@@ -311,7 +320,7 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$OUT_DIR"/* --clobber
           else
-            args=("$TAG" "$OUT_DIR"/* --title "$TAG" --notes-file "$NOTES_FILE" --generate-notes)
+            args=("$TAG" "$OUT_DIR"/* --title "$TAG" --notes-file "$NOTES_FILE" --generate-notes --verify-tag)
             if [[ "$PRERELEASE" == "true" ]]; then
               args+=(--prerelease)
             fi

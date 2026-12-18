@@ -385,6 +385,83 @@ func (s *Store) LoadRuntimeSettings(ctx context.Context, baseCfg *config.Config)
 	return rt, nil
 }
 
+// ErrSiYuanQueueDestination 表示现有队列还携带旧目的地的状态，不能改到未验证的目的地。
+var ErrSiYuanQueueDestination = errors.New("队列仍有未决的思源投递，不能切换地址或目标笔记本；请在原工作区核对，或使用新的队列与暂存目录")
+
+const queueDestinationKey = "queue_siyuan_target"
+
+func queueTarget(url, notebookID string) string {
+	url = strings.TrimRight(strings.TrimSpace(url), "/")
+	notebookID = strings.TrimSpace(notebookID)
+	if url == "" || notebookID == "" {
+		return ""
+	}
+	// Token 属于访问凭据而不是目的地标识；不同地址不能仅凭笔记本 ID 当作同一工作区。
+	return security.SHA256Hex(url + "\x00" + notebookID)
+}
+
+func guardQueueTarget(ctx context.Context, tx *sql.Tx, target string, changingSettings bool) error {
+	var pinned, savedURL, savedNotebook string
+	if err := tx.QueryRowContext(ctx, `
+SELECT COALESCE((SELECT value FROM settings WHERE key = ?), ''),
+       COALESCE((SELECT value FROM settings WHERE key = 'siyuan_url'), ''),
+       COALESCE((SELECT value FROM settings WHERE key = 'notebook_id'), '')`, queueDestinationKey).Scan(&pinned, &savedURL, &savedNotebook); err != nil {
+		return err
+	}
+	if pinned == "" {
+		// 升级前没有单独的队列绑定记录，已有保存地址与笔记本是唯一可用的旧目的地证据。
+		pinned = queueTarget(savedURL, savedNotebook)
+	}
+	if target != "" && target == pinned {
+		return nil
+	}
+
+	// 设置切换与任务领取共用写锁：即使正在上传的任务还未保存附件路径，也不能跨过去。
+	// Worker 自己检查时不因自己刚领取、尚未产生远端状态的任务而拒绝首次绑定。
+	var protected bool
+	if err := tx.QueryRowContext(ctx, `
+SELECT EXISTS (
+	SELECT 1 FROM messages m
+	WHERE m.status <> 'completed' AND (
+		(? AND m.status = 'processing')
+		OR m.status = 'uncertain' OR m.write_started = 1
+		OR m.siyuan_doc_id <> '' OR m.siyuan_block_id <> ''
+		OR EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = m.id AND a.siyuan_asset_path <> '')
+	)
+)`, changingSettings && pinned != "").Scan(&protected); err != nil {
+		return err
+	}
+	if protected {
+		return ErrSiYuanQueueDestination
+	}
+	return nil
+}
+
+// BindQueueDestination 在触及远端前校验并持久化队列目的地，覆盖仅由环境提供地址的重启场景。
+func (s *Store) BindQueueDestination(ctx context.Context, rt config.RuntimeSettings) error {
+	target := queueTarget(rt.SiYuanURL, rt.NotebookID)
+	if target == "" {
+		return ErrSiYuanQueueDestination
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := guardQueueTarget(ctx, tx, target, false); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO settings(key, value, is_secret, updated_at) VALUES (?, ?, 0, ?)
+ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+WHERE settings.value <> excluded.value`, queueDestinationKey, target, formatTime(time.Now())); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // SaveRuntimeSettings persists mutable settings in a single transaction.
 // If updateToken is false or tokenFromEnv is true, the stored siyuan_token is preserved untouched.
 func (s *Store) SaveRuntimeSettings(ctx context.Context, rt config.RuntimeSettings, updateToken bool, tokenFromEnv bool) error {
@@ -397,6 +474,11 @@ func (s *Store) SaveRuntimeSettings(ctx context.Context, rt config.RuntimeSettin
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	target := queueTarget(rt.SiYuanURL, rt.NotebookID)
+	if err := guardQueueTarget(ctx, tx, target, true); err != nil {
+		return err
+	}
 
 	upsert := func(key, value string, isSecret bool) error {
 		stored := value
@@ -420,6 +502,7 @@ ON CONFLICT(key) DO UPDATE SET
 	}
 
 	pairs := map[string]string{
+		queueDestinationKey:    target,
 		"siyuan_url":           strings.TrimRight(strings.TrimSpace(rt.SiYuanURL), "/"),
 		"notebook_id":          strings.TrimSpace(rt.NotebookID),
 		"notebook_name":        strings.TrimSpace(rt.NotebookName),
@@ -508,37 +591,18 @@ func (s *Store) CreateConsistentBackup(ctx context.Context, stagingDir, backupDi
 	_ = os.Remove(tmpDBPath)
 	defer func() { _ = os.Remove(tmpDBPath) }()
 
-	// Collect active staging files and run VACUUM INTO under write lock.
-	var stagingFiles []string
-	funcErr := func() error {
-		s.writeMu.Lock()
-		defer s.writeMu.Unlock()
-
-		escaped := strings.ReplaceAll(tmpDBPath, "'", "''")
-		if _, err := s.db.ExecContext(ctx, fmt.Sprintf("VACUUM INTO '%s'", escaped)); err != nil {
-			return fmt.Errorf("vacuum into: %w", err)
-		}
-
-		rows, err := s.db.QueryContext(ctx, `
-SELECT a.stored_filename
-FROM attachments a
-JOIN messages m ON m.id = a.message_id
-WHERE m.status <> 'completed' AND a.stored_filename <> ''`)
-		if err != nil {
-			return fmt.Errorf("query uncompleted attachments: %w", err)
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var fn string
-			if err := rows.Scan(&fn); err != nil {
-				return err
-			}
-			stagingFiles = append(stagingFiles, fn)
-		}
-		return rows.Err()
-	}()
-	if funcErr != nil {
-		return "", funcErr
+	// VACUUM 一次确定快照版本。CLI 自己的锁无法阻止另一进程推进线上队列，
+	// 所以附件清单也必须从真正在备份包里的快照查询。
+	s.writeMu.Lock()
+	escaped := strings.ReplaceAll(tmpDBPath, "'", "''")
+	_, err = s.db.ExecContext(ctx, fmt.Sprintf("VACUUM INTO '%s'", escaped))
+	s.writeMu.Unlock()
+	if err != nil {
+		return "", fmt.Errorf("vacuum into: %w", err)
+	}
+	stagingFiles, err := listSnapshotStagingFiles(ctx, tmpDBPath)
+	if err != nil {
+		return "", fmt.Errorf("read staging manifest from snapshot: %w", err)
 	}
 
 	archivePath := filepath.Join(backupDir, fmt.Sprintf("siyuan-capture-backup-%s-%s.tar.gz", stamp, randSuffix))
@@ -557,10 +621,14 @@ WHERE m.status <> 'completed' AND a.stored_filename <> ''`)
 		_ = os.Remove(tmpArchive)
 	}
 
-	addFile := func(diskPath, tarName string) error {
-		info, err := os.Stat(diskPath)
+	addFile := func(src *os.File, tarName string) error {
+		defer src.Close()
+		info, err := src.Stat()
 		if err != nil {
 			return err
+		}
+		if !info.Mode().IsRegular() {
+			return errors.New("backup entry is not a regular file")
 		}
 		hdr, err := tar.FileInfoHeader(info, "")
 		if err != nil {
@@ -571,31 +639,48 @@ WHERE m.status <> 'completed' AND a.stored_filename <> ''`)
 		if err := tw.WriteHeader(hdr); err != nil {
 			return err
 		}
-		src, err := os.Open(diskPath)
-		if err != nil {
-			return err
+		n, err := io.Copy(tw, src)
+		if err == nil && n != hdr.Size {
+			err = io.ErrUnexpectedEOF
 		}
-		defer src.Close()
-		_, err = io.Copy(tw, src)
 		return err
 	}
 
-	if err := addFile(tmpDBPath, "capture.db"); err != nil {
+	snapshot, err := os.Open(tmpDBPath)
+	if err != nil {
+		abortArchive()
+		return "", fmt.Errorf("open capture.db snapshot: %w", err)
+	}
+	if err := addFile(snapshot, "capture.db"); err != nil {
 		abortArchive()
 		return "", fmt.Errorf("archive capture.db: %w", err)
 	}
 
-	cleanStaging := filepath.Clean(stagingDir)
-	for _, fn := range stagingFiles {
-		base := filepath.Base(fn)
-		if base == "" || base == "." || base == ".." {
-			continue
+	if len(stagingFiles) > 0 {
+		root, err := os.OpenRoot(stagingDir)
+		if err != nil {
+			abortArchive()
+			return "", fmt.Errorf("open required staging directory: %w", err)
 		}
-		full := filepath.Join(cleanStaging, base)
-		if _, statErr := os.Stat(full); statErr == nil {
-			if err := addFile(full, filepath.Join("staging", base)); err != nil {
+		defer root.Close()
+		for _, fn := range stagingFiles {
+			if err := ctx.Err(); err != nil {
 				abortArchive()
-				return "", fmt.Errorf("archive staging %s: %w", base, err)
+				return "", err
+			}
+			// 快照要求的文件缺失或无效时必须失败，不得发布不完整归档。
+			if fn == "." || fn == ".." || filepath.Base(fn) != fn {
+				abortArchive()
+				return "", errors.New("invalid staging file name in backup snapshot")
+			}
+			src, err := root.Open(fn)
+			if err != nil {
+				abortArchive()
+				return "", fmt.Errorf("open required staging %q: %w", fn, err)
+			}
+			if err := addFile(src, "staging/"+fn); err != nil {
+				abortArchive()
+				return "", fmt.Errorf("archive staging %q: %w", fn, err)
 			}
 		}
 	}
@@ -612,6 +697,10 @@ WHERE m.status <> 'completed' AND a.stored_filename <> ''`)
 		return "", err
 	}
 	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpArchive)
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
 		_ = os.Remove(tmpArchive)
 		return "", err
 	}
@@ -638,6 +727,35 @@ WHERE m.status <> 'completed' AND a.stored_filename <> ''`)
 	}
 
 	return archivePath, nil
+}
+
+// listSnapshotStagingFiles 读取已封闭的快照，不打开线上 WAL，也不运行迁移。
+func listSnapshotStagingFiles(ctx context.Context, snapshotPath string) ([]string, error) {
+	escaped := strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23").Replace(snapshotPath)
+	db, err := sql.Open("sqlite", "file:"+escaped+"?mode=ro&immutable=1")
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	rows, err := db.QueryContext(ctx, `
+SELECT DISTINCT a.stored_filename
+FROM attachments a
+JOIN messages m ON m.id = a.message_id
+WHERE m.status <> 'completed' AND a.stored_filename <> ''
+ORDER BY a.stored_filename`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var names []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		names = append(names, name)
+	}
+	return names, rows.Err()
 }
 
 // CleanupCompletedStaging deletes staged files strictly belonging to completed messages older than retention.

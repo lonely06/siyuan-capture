@@ -299,3 +299,22 @@ func TestQRPINRedirectStateMachineAndMonitorE2E(t *testing.T) {
 		t.Fatalf("context_token not echoed: %v", gotTokens)
 	}
 }
+
+func TestIntakeReadyRequiresRecentSuccessfulPoll(t *testing.T) {
+	now := time.Now()
+	base := MonitorState{Status: "active", Running: true}
+	if base.IntakeReady(now) {
+		t.Fatal("仅启动长轮询不证明微信可用")
+	}
+	base.LastPollAt = now.Add(-time.Minute)
+	if !base.IntakeReady(now) {
+		t.Fatal("近期确认过上游回复的活跃监控应就绪")
+	}
+	if base.IntakeReady(now.Add(3 * time.Minute)) {
+		t.Fatal("长时间未获得上游确认后不应继续报告就绪")
+	}
+	base.LastError = "模拟暂存失败"
+	if base.IntakeReady(now) {
+		t.Fatal("尚未恢复的采集错误不能报告就绪")
+	}
+}

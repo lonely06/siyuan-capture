@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,7 @@ import (
 	"github.com/lonely06/siyuan-capture/internal/config"
 	"github.com/lonely06/siyuan-capture/internal/core"
 	"github.com/lonely06/siyuan-capture/internal/media"
+	"github.com/lonely06/siyuan-capture/internal/siyuan"
 	"github.com/lonely06/siyuan-capture/internal/storage"
 	webassets "github.com/lonely06/siyuan-capture/web"
 )
@@ -146,6 +148,35 @@ func TestWebSecurityAuthCSRFOneWayTokenAndHealth(t *testing.T) {
 		t.Fatalf("could not extract csrf_token from dashboard HTML")
 	}
 	csrfToken := csrfMatch[1]
+
+	// 未成功暂存的媒体没有重投条件，UI 和实际 POST 路由都不能将它重新入队。
+	const intakeError = "模拟媒体下载未完成"
+	_, err = store.EnqueueSingleMessage(ctx, storage.Message{
+		ID: "failed-media", Channel: "wechat", AccountID: "mock-bot", ExternalMsgID: "failed-media",
+		SenderID: "mock-user", MsgType: "file", RouteAlias: core.RouteDailyInbox,
+		Status: storage.StatusFailed, LastError: intakeError,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/queue", nil)
+	req.AddCookie(sessCookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), intakeError) ||
+		!strings.Contains(rec.Body.String(), "请在来源渠道重新发送") || strings.Contains(rec.Body.String(), "/queue/failed-media/retry") {
+		t.Fatalf("失败媒体队列页面没有正确保留诊断或隐藏重试：code=%d", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/queue/failed-media/retry", strings.NewReader(url.Values{"csrf_token": {csrfToken}}.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(sessCookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	rejected, getErr := store.GetMessage(ctx, "failed-media")
+	if rec.Code != http.StatusSeeOther || getErr != nil || rejected.Status != storage.StatusFailed ||
+		rejected.LastError != intakeError || rejected.WriteStarted || worker.ProcessOnce(ctx) {
+		t.Fatalf("实际重试端点不应重排无内容的媒体：code=%d err=%v", rec.Code, getErr)
+	}
 
 	// 6. POST /siyuan/save WITHOUT CSRF token MUST be rejected 403!
 	saveForm := url.Values{"siyuan_url": {"http://siyuan:6806"}, "siyuan_token": {"super_secret_siyuan_token_9999"}}
@@ -277,5 +308,121 @@ func TestWebSecurityAuthCSRFOneWayTokenAndHealth(t *testing.T) {
 	}
 	if !hostCookieClearedSecure {
 		t.Fatalf("expected %s logout cookie to have MaxAge<0 and Secure=true, got %+v", cookieNameHost, rec.Result().Cookies())
+	}
+}
+
+func TestHealthReadySeparatesNotebookAndWeChatFromLiveness(t *testing.T) {
+	ctx := context.Background()
+	cfg := &config.Config{DataDir: t.TempDir()}
+	store, err := storage.Open(ctx, cfg.DBPath(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close(ctx)
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var data any
+		switch r.URL.Path {
+		case "/api/system/version":
+			data = "3.9.0"
+		case "/api/system/bootProgress":
+			data = map[string]int{"progress": 100}
+		case "/api/notebook/lsNotebooks":
+			data = map[string]any{"notebooks": []map[string]any{
+				{"id": "open", "name": "测试笔记本", "closed": false},
+				{"id": "closed", "name": "已关闭", "closed": true},
+			}}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": data})
+	}))
+	defer mock.Close()
+	factory := func(rt config.RuntimeSettings) (*siyuan.Client, error) {
+		return siyuan.NewClientWithHTTPClient(rt.SiYuanURL, rt.SiYuanToken, mock.Client()), nil
+	}
+	worker := core.NewWorker(store, nil, cfg, factory, nil, nil)
+	srv, err := NewServer(Deps{Config: cfg, Store: store, Worker: worker, NewSiYuan: factory})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, notebookID string
+		wantReady        bool
+	}{
+		{"未选择目标", "", false},
+		{"笔记本不存在", "missing", false},
+		{"笔记本已关闭", "closed", false},
+		{"笔记本可写但微信未绑定", "open", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := config.DefaultRuntimeSettings(cfg)
+			rt.SiYuanURL, rt.NotebookID = mock.URL, tc.notebookID
+			if err := store.SaveRuntimeSettings(ctx, rt, false, false); err != nil {
+				t.Fatal(err)
+			}
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health/live", nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("外部组件状态不能影响活性检查：%d", rec.Code)
+			}
+			rec = httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health/ready", nil))
+			var got struct {
+				Ready              bool  `json:"ready"`
+				WeChatCaptureReady *bool `json:"wechat_capture_ready"`
+				Components         map[string]struct {
+					OK     bool   `json:"ok"`
+					Status string `json:"status"`
+				} `json:"components"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+				t.Fatal(err)
+			}
+			wantCode := http.StatusServiceUnavailable
+			if tc.wantReady {
+				wantCode = http.StatusOK
+			}
+			if rec.Code != wantCode || got.Ready != tc.wantReady || got.Components["siyuan"].OK != tc.wantReady ||
+				got.WeChatCaptureReady == nil || *got.WeChatCaptureReady || got.Components["wechat"].Status != "unbound" {
+				t.Fatalf("就绪探针没有区分笔记本、微信和本地活性：code=%d body=%s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestRejectedDestinationSaveDoesNotContactCandidate(t *testing.T) {
+	ctx := context.Background()
+	cfg := &config.Config{DataDir: t.TempDir()}
+	store, err := storage.Open(ctx, cfg.DBPath(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close(ctx)
+	rt := config.DefaultRuntimeSettings(cfg)
+	rt.SiYuanURL, rt.NotebookID = "http://original.test", "notebook"
+	if err := store.SaveRuntimeSettings(ctx, rt, false, false); err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.EnqueueSingleMessage(ctx, storage.Message{
+		ID: "ambiguous", Channel: "web", ExternalMsgID: "ambiguous", ContentText: "模拟正文",
+		Status: storage.StatusUncertain, WriteStarted: true, SiYuanBlockID: "20261218120000-block01",
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var clientCalls int
+	s := Server{cfg: cfg, store: store, newSiYuan: func(config.RuntimeSettings) (*siyuan.Client, error) {
+		clientCalls++
+		return nil, nil
+	}}
+	form := url.Values{"siyuan_url": {"http://candidate.test"}, "notebook_id": {"notebook"}}
+	req := httptest.NewRequest(http.MethodPost, "/siyuan/save", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	s.handleSiYuanSave(rec, req, nil)
+	got, err := store.LoadRuntimeSettings(ctx, cfg)
+	if rec.Code != http.StatusSeeOther || err != nil || got.SiYuanURL != rt.SiYuanURL || clientCalls != 0 {
+		t.Fatalf("拒绝切换时不得联系候选地址：code=%d clientCalls=%d err=%v", rec.Code, clientCalls, err)
 	}
 }

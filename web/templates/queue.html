@@ -69,10 +69,14 @@
                 <button type="submit" class="btn btn-danger btn-sm">放弃</button>
               </form>
             {{else if or (eq .Status "failed") (eq .Status "retrying")}}
-              <form method="post" action="/queue/{{.ID}}/retry" class="inline-form">
-                <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
-                <button type="submit" class="btn btn-sm">手动重试</button>
-              </form>
+              {{if .CanRetryDelivery}}
+                <form method="post" action="/queue/{{.ID}}/retry" class="inline-form">
+                  <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+                  <button type="submit" class="btn btn-sm">手动重试</button>
+                </form>
+              {{else}}
+                <span class="muted">请在来源渠道重新发送</span>
+              {{end}}
             {{else}}
               <span class="muted">-</span>
             {{end}}

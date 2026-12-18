@@ -1,6 +1,9 @@
 package storage
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // Message processing statuses (strict state machine).
 const (
@@ -69,6 +72,15 @@ type Message struct {
 	CreatedAt        time.Time
 	UpdatedAt        time.Time
 	Attachments      []Attachment
+}
+
+// CanRetryDelivery 判断队列保留了可投递的内容，或此前发起过需要对账的写入。
+func (m Message) CanRetryDelivery() bool {
+	return strings.TrimSpace(m.ContentText) != "" ||
+		strings.TrimSpace(m.RefSummary) != "" ||
+		strings.TrimSpace(m.RefSvrID) != "" ||
+		len(m.Attachments) > 0 ||
+		(m.WriteStarted && m.SiYuanBlockID != "")
 }
 
 // Attachment represents a staged or uploaded media file linked to a Message.

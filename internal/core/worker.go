@@ -20,6 +20,9 @@ import (
 const (
 	maxRetryAttempts   = 12
 	sessionIdleTimeout = 12 * time.Hour
+	deliveryTimeout    = 20 * time.Second
+	queueFinalizeGrace = 5 * time.Second
+	staleProcessingAge = time.Minute
 )
 
 // ReplySender decouples the core worker from concrete channel transports (e.g. WeChat).
@@ -208,45 +211,65 @@ func (w *Worker) ProcessOnce(ctx context.Context) bool {
 		return false
 	}
 
-	// Dedicated bounded context detached from sudden SIGTERM so an in-flight write settles cleanly within stop_grace_period.
-	opCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
+	// 网络操作到期后仍保留写入队列状态的预算；总时限低于容器停止宽限。
+	stateCtx, cancelState := context.WithTimeout(context.WithoutCancel(ctx), deliveryTimeout+queueFinalizeGrace)
+	defer cancelState()
+	opCtx, cancelOp := context.WithTimeout(stateCtx, deliveryTimeout)
+	defer cancelOp()
 
-	w.deliverMessage(opCtx, msg)
+	w.deliverMessage(opCtx, stateCtx, msg)
 	return true
 }
 
-func (w *Worker) deliverMessage(ctx context.Context, msg *storage.Message) {
+func (w *Worker) deliverMessage(ctx, stateCtx context.Context, msg *storage.Message) {
+	// 兼容被旧版本重新入队的空采集；从未写入的空记录不能伪装成归档成功。
+	if !msg.CanRetryDelivery() {
+		reason := strings.TrimSpace(msg.LastError)
+		if reason == "" {
+			reason = storage.ErrNoRetryPayload.Error()
+		}
+		w.logQueueUpdate(msg.ID, w.store.MarkFailed(stateCtx, msg.ID, reason, "❌ 未保留可归档的内容，请在来源渠道重新发送。"))
+		return
+	}
 	rt, err := w.store.LoadRuntimeSettings(ctx, w.baseCfg)
 	if err != nil {
-		w.scheduleRetry(ctx, msg, fmt.Errorf("load settings: %w", err), false)
+		w.scheduleRetry(stateCtx, msg, fmt.Errorf("load settings: %w", err), false)
 		return
 	}
 	if strings.TrimSpace(rt.SiYuanURL) == "" || strings.TrimSpace(rt.NotebookID) == "" {
-		w.scheduleRetry(ctx, msg, errors.New("思源地址或目标笔记本尚未配置，请在管理后台「思源与路由」完成配置"), false)
+		w.scheduleRetry(stateCtx, msg, errors.New("思源地址或目标笔记本尚未配置，请在管理后台「思源与路由」完成配置"), false)
+		return
+	}
+
+	if err := w.store.BindQueueDestination(ctx, rt); err != nil {
+		if msg.WriteStarted {
+			w.logQueueUpdate(msg.ID, w.store.MarkUncertain(stateCtx, msg.ID, err.Error()))
+		} else {
+			w.scheduleRetry(stateCtx, msg, err, false)
+		}
 		return
 	}
 
 	syClient, err := w.getSiYuanClient(rt)
 	if err != nil {
-		w.scheduleRetry(ctx, msg, fmt.Errorf("init siyuan client: %w", err), false)
+		w.scheduleRetry(stateCtx, msg, fmt.Errorf("init siyuan client: %w", err), false)
 		return
 	}
 
 	// If message already has a pre-generated block ID from an earlier ambiguous attempt, reconcile FIRST!
 	// NEVER fall through to AppendBlock when SiYuan is unreachable during pre-write reconciliation.
 	if msg.SiYuanBlockID != "" && msg.WriteStarted {
-		reconciled, handled := w.tryReconcileWithClient(ctx, syClient, msg)
+		reconciled, handled := w.tryReconcileWithClient(ctx, stateCtx, syClient, msg)
 		if reconciled || handled {
 			return
 		}
-		_ = w.store.MarkUncertain(ctx, msg.ID, "思源暂不可达，无法完成前置幂等对账，保持待核对状态以避免重复写入")
+		w.logQueueUpdate(msg.ID, w.store.MarkUncertain(stateCtx, msg.ID, "思源暂不可达，无法完成前置幂等对账，保持待核对状态以避免重复写入"))
 		return
 	}
 
 	// Verify SiYuan bootProgress == 100 and target notebook is open
 	if _, err := syClient.CheckNotebookReady(ctx, rt.NotebookID); err != nil {
-		w.scheduleRetry(ctx, msg, err, false)
+		w.scheduleRetry(stateCtx, msg, err, false)
 		return
 	}
 
@@ -257,16 +280,16 @@ func (w *Worker) deliverMessage(ctx context.Context, msg *storage.Message) {
 		if att.SiYuanAssetPath == "" {
 			stagedPath, pathErr := w.stager.ResolveStagedPath(att.StoredFilename)
 			if pathErr != nil {
-				_ = w.store.MarkFailed(ctx, msg.ID, "暂存附件路径异常: "+pathErr.Error(), "❌ 附件读取失败，请在管理后台检查队列详情")
+				w.logQueueUpdate(msg.ID, w.store.MarkFailed(stateCtx, msg.ID, "暂存附件路径异常: "+pathErr.Error(), "❌ 附件读取失败，请在管理后台检查队列详情"))
 				return
 			}
 			assetPath, upErr := syClient.UploadAsset(ctx, stagedPath, att.OriginalName, att.MimeType)
 			if upErr != nil {
-				w.scheduleRetry(ctx, msg, fmt.Errorf("上传附件 %s 失败: %w", att.OriginalName, upErr), false)
+				w.scheduleRetry(stateCtx, msg, fmt.Errorf("上传附件 %s 失败: %w", att.OriginalName, upErr), false)
 				return
 			}
 			att.SiYuanAssetPath = assetPath
-			if err := w.store.UpdateAttachmentAssetPath(ctx, att.ID, assetPath); err != nil {
+			if err := w.store.UpdateAttachmentAssetPath(stateCtx, att.ID, assetPath); err != nil {
 				w.logger.Warn("persist uploaded asset path failed", "attachment_id", att.ID, "err", err)
 			}
 		}
@@ -301,10 +324,10 @@ func (w *Worker) deliverMessage(ctx context.Context, msg *storage.Message) {
 			createdDocID, fullPath, cErr := syClient.CreateStandaloneDoc(ctx, rt.NotebookID, segments, datedTitle, "", "", rt.AutoCreateDocs)
 			if cErr != nil {
 				if errors.Is(cErr, siyuan.ErrAmbiguousDocPath) {
-					_ = w.store.MarkFailed(ctx, msg.ID, fmt.Sprintf("创建长文文档冲突: %v", cErr), "❌ 思源目录存在同名歧义文档，请整理后在管理后台手动重试。")
+					w.logQueueUpdate(msg.ID, w.store.MarkFailed(stateCtx, msg.ID, fmt.Sprintf("创建长文文档冲突: %v", cErr), "❌ 思源目录存在同名歧义文档，请整理后在管理后台手动重试。"))
 					return
 				}
-				w.scheduleRetry(ctx, msg, fmt.Errorf("创建长文文档失败: %w", cErr), false)
+				w.scheduleRetry(stateCtx, msg, fmt.Errorf("创建长文文档失败: %w", cErr), false)
 				return
 			}
 			docID = createdDocID
@@ -314,10 +337,10 @@ func (w *Worker) deliverMessage(ctx context.Context, msg *storage.Message) {
 		resolvedDocID, rErr := syClient.EnsureDocPath(ctx, rt.NotebookID, segments, rt.AutoCreateDocs)
 		if rErr != nil {
 			if errors.Is(rErr, siyuan.ErrAmbiguousDocPath) {
-				_ = w.store.MarkFailed(ctx, msg.ID, fmt.Sprintf("目标文档路径存在同名歧义: %v", rErr), "❌ 思源目标路径存在多个同名文档，请合并或重命名后在后台重试。")
+				w.logQueueUpdate(msg.ID, w.store.MarkFailed(stateCtx, msg.ID, fmt.Sprintf("目标文档路径存在同名歧义: %v", rErr), "❌ 思源目标路径存在多个同名文档，请合并或重命名后在后台重试。"))
 				return
 			}
-			w.scheduleRetry(ctx, msg, fmt.Errorf("解析/创建目标文档失败: %w", rErr), false)
+			w.scheduleRetry(stateCtx, msg, fmt.Errorf("解析/创建目标文档失败: %w", rErr), false)
 			return
 		}
 		docID = resolvedDocID
@@ -360,7 +383,7 @@ func (w *Worker) deliverMessage(ctx context.Context, msg *storage.Message) {
 
 	if err := w.store.MarkWriteStarted(ctx, msg.ID, rt.NotebookID, docID, docPath, blockID, renderedMD); err != nil {
 		w.logger.Error("persist write_started failed", "msg_id", msg.ID, "err", err)
-		w.scheduleRetry(ctx, msg, err, false)
+		w.scheduleRetry(stateCtx, msg, err, false)
 		return
 	}
 
@@ -372,8 +395,9 @@ func (w *Worker) deliverMessage(ctx context.Context, msg *storage.Message) {
 				"msg_id", msg.ID, "expected_block_id", blockID, "returned_block_id", returnedID)
 		}
 		replyText := buildSuccessReply(docPath, msg)
-		if err := w.store.MarkCompleted(ctx, msg.ID, docID, docPath, blockID, replyText); err != nil {
-			w.logger.Error("mark completed failed", "msg_id", msg.ID, "err", err)
+		if err := w.store.MarkCompleted(stateCtx, msg.ID, docID, docPath, blockID, replyText); err != nil {
+			w.logQueueUpdate(msg.ID, err)
+			return
 		}
 		w.logger.Info("capture archived to siyuan", "msg_id", msg.ID, "doc_path", docPath, "block_id", blockID)
 		return
@@ -388,22 +412,33 @@ func (w *Worker) deliverMessage(ctx context.Context, msg *storage.Message) {
 	msg.SiYuanDocPath = docPath
 	msg.WriteStarted = true
 
-	if reconciled, stop := w.tryReconcileWithClient(ctx, syClient, msg); reconciled || stop {
+	if reconciled, stop := w.tryReconcileWithClient(ctx, stateCtx, syClient, msg); reconciled || stop {
 		return
 	}
 
 	// If still ambiguous (e.g. SiYuan timed out / went offline during write), move to 'uncertain'!
-	_ = w.store.MarkUncertain(ctx, msg.ID, fmt.Sprintf("写入后响应异常待对账: %v", appendErr))
+	w.logQueueUpdate(msg.ID, w.store.MarkUncertain(stateCtx, msg.ID, fmt.Sprintf("写入后响应异常待对账: %v", appendErr)))
 }
 
 // ReconcileUncertain checks all 'uncertain' messages against SiYuan /api/attr/getBlockAttrs.
 func (w *Worker) ReconcileUncertain(ctx context.Context) {
+	// 上一次若无法持久化结束状态，恢复时按是否已发起写入分流，绝不盲目重投。
+	if recovered, err := w.store.RecoverProcessingBefore(ctx, time.Now().Add(-staleProcessingAge)); err != nil {
+		w.logger.Error("recover stale processing failed", "err", err)
+	} else if recovered.RequeuedPending > 0 || recovered.MarkedUncertain > 0 {
+		w.logger.Warn("recovered stale processing",
+			"requeued_pending", recovered.RequeuedPending, "marked_uncertain", recovered.MarkedUncertain)
+	}
 	items, err := w.store.ListUncertainMessages(ctx, 20)
 	if err != nil || len(items) == 0 {
 		return
 	}
 	rt, err := w.store.LoadRuntimeSettings(ctx, w.baseCfg)
-	if err != nil || rt.SiYuanURL == "" {
+	if err != nil || rt.SiYuanURL == "" || rt.NotebookID == "" {
+		return
+	}
+	if err := w.store.BindQueueDestination(ctx, rt); err != nil {
+		w.logger.Warn("queue reconciliation destination not verified", "err", err)
 		return
 	}
 	syClient, err := w.getSiYuanClient(rt)
@@ -414,7 +449,11 @@ func (w *Worker) ReconcileUncertain(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		_, _ = w.tryReconcileWithClient(ctx, syClient, &items[i])
+		msg := &items[i]
+		_, handled := w.tryReconcileWithClient(ctx, ctx, syClient, msg)
+		if !handled && ctx.Err() == nil {
+			w.logQueueUpdate(msg.ID, w.store.DeferUncertainReconcile(ctx, msg.ID, msg.UpdatedAt))
+		}
 	}
 }
 
@@ -440,6 +479,9 @@ func (w *Worker) ReconcileMessageNow(ctx context.Context, msgID string) (string,
 	}
 	rt, err := w.store.LoadRuntimeSettings(ctx, w.baseCfg)
 	if err != nil {
+		return "", err
+	}
+	if err := w.store.BindQueueDestination(ctx, rt); err != nil {
 		return "", err
 	}
 	syClient, err := w.getSiYuanClient(rt)
@@ -474,7 +516,7 @@ func (w *Worker) ReconcileMessageNow(ctx context.Context, msgID string) (string,
 	return "", fmt.Errorf("无法连接思源完成对账: %w", gErr)
 }
 
-func (w *Worker) tryReconcileWithClient(ctx context.Context, syClient *siyuan.Client, msg *storage.Message) (reconciled bool, handled bool) {
+func (w *Worker) tryReconcileWithClient(ctx, stateCtx context.Context, syClient *siyuan.Client, msg *storage.Message) (reconciled bool, handled bool) {
 	if msg.SiYuanBlockID == "" {
 		return false, false
 	}
@@ -482,19 +524,22 @@ func (w *Worker) tryReconcileWithClient(ctx context.Context, syClient *siyuan.Cl
 	if err == nil {
 		if blockAttrsMatch(attrs, msg) {
 			replyText := buildSuccessReply(msg.SiYuanDocPath, msg)
-			_ = w.store.MarkCompleted(ctx, msg.ID, msg.SiYuanDocID, msg.SiYuanDocPath, msg.SiYuanBlockID, replyText)
+			if err := w.store.MarkCompleted(stateCtx, msg.ID, msg.SiYuanDocID, msg.SiYuanDocPath, msg.SiYuanBlockID, replyText); err != nil {
+				w.logQueueUpdate(msg.ID, err)
+				return false, false
+			}
 			w.logger.Info("reconciled uncertain block via getBlockAttrs (no duplicate written)",
 				"msg_id", msg.ID, "block_id", msg.SiYuanBlockID)
 			return true, true
 		}
 		// Block ID exists with a different capture ID -> mark uncertain for manual inspection
-		_ = w.store.MarkUncertain(ctx, msg.ID, "块 ID 存在但 custom-capture-id 不匹配，请人工核对")
-		return false, true
+		err := w.store.MarkUncertain(stateCtx, msg.ID, "块 ID 存在但 custom-capture-id 不匹配，请人工核对")
+		w.logQueueUpdate(msg.ID, err)
+		return false, err == nil
 	}
 	if errors.Is(err, siyuan.ErrBlockNotFound) {
 		// SiYuan confirmed online that the block does NOT exist -> safe to retry!
-		w.scheduleRetry(ctx, msg, errors.New("对账确认远端块未落盘，安排安全重试"), true)
-		return false, true
+		return false, w.scheduleRetry(stateCtx, msg, errors.New("对账确认远端块未落盘，安排安全重试"), true)
 	}
 	// SiYuan unreachable -> leave uncertain until next reconciliation cycle
 	return false, false
@@ -631,31 +676,35 @@ func (w *Worker) CheckSiYuanLive(ctx context.Context) (ok bool, version string, 
 	if err != nil {
 		return false, "", security.RedactString(err.Error())
 	}
-	bp, err := syClient.BootProgress(probeCtx)
-	if err != nil {
+	if strings.TrimSpace(rt.NotebookID) == "" {
+		return false, ver, "connected (notebook not selected)"
+	}
+	if _, err := syClient.CheckNotebookReady(probeCtx, rt.NotebookID); err != nil {
 		return false, ver, security.RedactString(err.Error())
-	}
-	if bp.Progress < 100 {
-		return false, ver, fmt.Sprintf("booting %d%%", bp.Progress)
-	}
-	if rt.NotebookID == "" {
-		return true, ver, "connected (notebook not selected)"
 	}
 	return true, ver, "ready"
 }
 
-func (w *Worker) scheduleRetry(ctx context.Context, msg *storage.Message, cause error, resetWriteStarted bool) {
+// logQueueUpdate 不把远端结果当作队列已持久化；写失败由待核对轮询或陈旧任务恢复跟进。
+func (w *Worker) logQueueUpdate(msgID string, err error) bool {
+	if err != nil {
+		w.logger.Error("persist queue transition failed", "msg_id", msgID, "err", err)
+		return false
+	}
+	return true
+}
+
+func (w *Worker) scheduleRetry(ctx context.Context, msg *storage.Message, cause error, resetWriteStarted bool) bool {
 	nextAttempt := msg.RetryCount + 1
 	if nextAttempt > maxRetryAttempts {
 		w.logger.Error("message exceeded max retries", "msg_id", msg.ID, "err", cause)
-		_ = w.store.MarkFailed(ctx, msg.ID, cause.Error(), "❌ 写入思源多次失败，记录仍安全保留在本地队列，请在管理后台排查后重试。")
-		return
+		return w.logQueueUpdate(msg.ID, w.store.MarkFailed(ctx, msg.ID, cause.Error(), "❌ 写入思源多次失败，记录仍安全保留在本地队列，请在管理后台排查后重试。"))
 	}
 	delay := backoffDelay(nextAttempt)
 	nextAt := time.Now().UTC().Add(delay)
 	w.logger.Warn("scheduling message retry",
 		"msg_id", msg.ID, "attempt", nextAttempt, "delay", delay.String(), "err", cause)
-	_ = w.store.MarkRetrying(ctx, msg.ID, nextAttempt, nextAt, cause.Error(), resetWriteStarted)
+	return w.logQueueUpdate(msg.ID, w.store.MarkRetrying(ctx, msg.ID, nextAttempt, nextAt, cause.Error(), resetWriteStarted))
 }
 
 func backoffDelay(attempt int) time.Duration {

@@ -379,16 +379,19 @@ func (s *Server) handleHealthReady(w http.ResponseWriter, r *http.Request) {
 	}
 	pending, _ := s.store.CountPendingQueue(r.Context())
 
+	// HTTP 就绪表示手动快记可投递；微信是单独的入口，不能把“正在轮询”当作上游已经应答。
 	ready := dbOK && syOK
+	wxReady := wxState.IntakeReady(time.Now())
 	if !ready {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"ready": dbOK && syOK,
+		"ready":                ready,
+		"wechat_capture_ready": ready && wxReady,
 		"components": map[string]any{
 			"sqlite": map[string]any{"ok": dbOK},
 			"siyuan": map[string]any{"ok": syOK, "version": syVer, "detail": syDetail},
-			"wechat": map[string]any{"status": wxState.Status, "running": wxState.Running},
+			"wechat": map[string]any{"ok": wxReady, "status": wxState.Status, "running": wxState.Running},
 		},
 		"queue_pending": pending,
 	})
