@@ -158,6 +158,67 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
+      # 先用已验证的提交做本地冒烟，后续多架构构建复用同一个 Buildx 缓存。
+      - name: Build local linux/amd64 image for release smoke test
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: "false"
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: siyuan-capture:ci-smoke
+          cache-from: type=gha,scope=release
+
+      - name: Smoke test hardened Distroless container
+        shell: bash
+        run: |
+          set -euo pipefail
+          DATA_DIR="$RUNNER_TEMP/smoke-data"
+          CONTAINER_NAME="siyuan-capture-smoke"
+          cleanup() {
+            docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+            sudo rm -rf "$DATA_DIR" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          mkdir -p "$DATA_DIR"
+          sudo chown 1000:1000 "$DATA_DIR"
+
+          ver_out="$(docker run --rm siyuan-capture:ci-smoke version)"
+          echo "Binary version: $ver_out"
+          if [[ "$ver_out" != siyuan-capture\ v* ]]; then
+            echo "::error::Unexpected image version output"
+            exit 1
+          fi
+
+          docker run -d \
+            --name "$CONTAINER_NAME" \
+            --user 1000:1000 \
+            --read-only \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=128m \
+            -v "$DATA_DIR:/data" \
+            siyuan-capture:ci-smoke serve
+
+          healthy=0
+          for i in $(seq 1 15); do
+            if docker exec "$CONTAINER_NAME" /app/siyuan-capture healthcheck; then
+              healthy=1
+              break
+            fi
+            sleep 1
+          done
+
+          if [[ "$healthy" -ne 1 ]]; then
+            echo "Container failed healthcheck; logs:"
+            docker logs "$CONTAINER_NAME" || true
+            exit 1
+          fi
+          echo "Distroless hardened container healthcheck passed."
+
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -226,6 +287,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.verify.outputs.commit_sha }}
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up Go
@@ -293,36 +355,93 @@ jobs:
           PRERELEASE: ${{ needs.verify.outputs.prerelease }}
           IMAGE_DIGEST: ${{ needs.docker-publish.outputs.digest }}
           IMAGE_BASE: ${{ needs.verify.outputs.image_repo }}
+          SOURCE_SHA: ${{ needs.verify.outputs.commit_sha }}
         run: |
           set -euo pipefail
           OUT_DIR="$RUNNER_TEMP/release-assets"
           NOTES_FILE="$RUNNER_TEMP/release-notes.md"
 
-          cat > "$NOTES_FILE" <<EOF
-          ## 容器镜像（多架构：\`linux/amd64\`、\`linux/arm64\`）
+          # 已发布版本重跑只更新附件，不覆盖维护者编辑过的发布说明。
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$OUT_DIR"/* --clobber
+            exit 0
+          fi
+
+          # 沿当前提交的第一父链找对照版本；稳定版不以 RC 为基线。
+          prev_tag=""
+          range="HEAD"
+          if git rev-parse --verify --quiet 'HEAD^' >/dev/null; then
+            describe=(git describe --tags --first-parent --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*')
+            if [[ "$PRERELEASE" == "false" ]]; then
+              describe+=(--exclude '*-*')
+            fi
+            prev_tag="$("${describe[@]}" 'HEAD^' 2>/dev/null || true)"
+            if [[ -n "$prev_tag" ]]; then
+              range="refs/tags/$prev_tag..HEAD"
+            fi
+          fi
+
+          # 可在该版本提交中提供手写更新正文；否则从本仓库实际提交整理。
+          custom_notes=".github/release-notes/${TAG}.md"
+          {
+            printf '## 更新内容\n\n'
+            if custom_content="$(git show "HEAD:$custom_notes" 2>/dev/null)" && [[ -n "$custom_content" ]]; then
+              printf '%s\n' "$custom_content"
+            else
+              if [[ -n "$prev_tag" ]]; then
+                printf '相对于 `%s` 的改动：\n\n' "$prev_tag"
+              else
+                printf '未找到可比较的前序版本标签，以下按截至本版的提交整理。\n\n'
+              fi
+              commits="$(git rev-list --reverse --topo-order --no-merges "$range")"
+              if [[ -z "$commits" ]]; then
+                printf '%s\n' '- 此范围内没有独立的非合并提交。'
+              else
+                while IFS= read -r commit; do
+                  message="$(git show -s --format=%B "$commit")"
+                  summary="${message%%$'\n'*}"
+                  printf -- '- %s\n' "${summary:-提交 ${commit:0:7}}"
+                  if [[ "$message" == *$'\n'* ]]; then
+                    while IFS= read -r line; do
+                      if [[ "$line" == '- '* ]]; then
+                        printf '  %s\n' "$line"
+                      fi
+                    done <<< "${message#*$'\n'}"
+                  fi
+                done <<< "$commits"
+              fi
+            fi
+            if [[ -n "$prev_tag" ]]; then
+              prev_sha="$(git rev-parse --verify "refs/tags/$prev_tag^{commit}")"
+              printf '\n[查看完整改动](%s/%s/compare/%s...%s)\n' \
+                "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$prev_sha" "$SOURCE_SHA"
+            fi
+          } > "$NOTES_FILE"
+
+          cat >> "$NOTES_FILE" <<EOF
+
+          ## 安装与更新
+
+          容器镜像支持 \`linux/amd64\` 和 \`linux/arm64\`：
 
           \`\`\`bash
           docker pull ${IMAGE_BASE}:${VERSION}
           \`\`\`
 
-          - **Digest**: \`${IMAGE_DIGEST}\`
           - **镜像标签**：仅发布明确版本，不更新 \`latest\` 或主次版本浮动标签。
           - **离线导入（如飞牛 NAS fnOS）**：下载下方 \`siyuan-capture_${VERSION}_docker_linux_<arch>.tar.gz\` 后执行：
             \`\`\`bash
             gunzip -c siyuan-capture_${VERSION}_docker_linux_amd64.tar.gz | docker load
             \`\`\`
 
-          ## 校验和
+          ## 验证与校验
 
-          所有二进制与离线镜像归档的 SHA-256 校验和见附件 \`SHA256SUMS.txt\`。
+          - **镜像 Digest**：\`${IMAGE_DIGEST}\`
+          - **文件校验和**：所有二进制与离线镜像归档的 SHA-256 见附件 \`SHA256SUMS.txt\`。
           EOF
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$OUT_DIR"/* --clobber
-          else
-            args=("$TAG" "$OUT_DIR"/* --title "$TAG" --notes-file "$NOTES_FILE" --generate-notes --verify-tag)
-            if [[ "$PRERELEASE" == "true" ]]; then
-              args+=(--prerelease)
-            fi
-            gh release create "${args[@]}"
+          args=("$TAG" "$OUT_DIR"/* --title "$TAG" --notes-file "$NOTES_FILE" --verify-tag)
+          if [[ "$PRERELEASE" == "true" ]]; then
+            args+=(--prerelease)
           fi
+          gh release create "${args[@]}"

@@ -1,14 +1,7 @@
 name: CI
 
 on:
-  push:
-    branches:
-      - main
-    paths-ignore:
-      - 'README.md'
-      - 'SECURITY.md'
-      - 'AGENTS.md'
-      - 'LICENSE'
+  # 直推 main 不自动运行；合并前走 PR 检查，需要时可手动运行。
   pull_request:
     branches:
       - main
@@ -110,7 +103,10 @@ jobs:
 
           ver_out="$(docker run --rm siyuan-capture:ci-smoke version)"
           echo "Binary version: $ver_out"
-          [[ "$ver_out" == siyuan-capture\ v* ]]
+          if [[ "$ver_out" != siyuan-capture\ v* ]]; then
+            echo "::error::Unexpected image version output"
+            exit 1
+          fi
 
           docker run -d \
             --name "$CONTAINER_NAME" \
