@@ -4,7 +4,7 @@
 
 - **定位与技术栈**：`siyuan-capture`（思源快记，MIT），独立第三方轻量自托管多渠道思源笔记收集服务（Phase 1 微信 ClawBot 闭环已交付，目标基线 SiYuan ≥ v3.9.0）。纯静态无 Cgo Go 1.26 单二进制（`cmd/siyuan-capture`、`internal/*`、`web/` `embed.FS`），标准库 `net/http` + `html/template` + 本地 `htmx.min.js`（零前端构建链/零 CDN），SQLite 3 WAL 单写库（`modernc.org/sqlite` + `internal/storage/migrations.go` 顺序迁移），`tetratelabs/wazero` + 内嵌 `silk.wasm` 语音沙箱转码，多阶段构建至 `gcr.io/distroless/static-debian12:nonroot`（`1000:1000`，`read_only: true`）。
 - **常用验证命令**：
-  - 静态检查与竞态测试（宿主无本地 `go` 时在 `golang:1.26-bookworm` 容器内只读挂载 `/src` 执行）：`go vet ./...`、`go test -race -count=1 ./...`
+  - 静态检查与竞态测试（宿主无本地 `go` 时在 `golang:1.26.12-bookworm` 容器内只读挂载 `/src` 执行）：`go vet ./...`、`go test -race -count=1 ./...`
   - 纯静态编译（产物放 `/tmp`）：`CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /tmp/siyuan-capture ./cmd/siyuan-capture`
   - 容器与改动检查：`docker compose config -q`、`docker build`、`git diff --check`
 - **项目专属边界**：

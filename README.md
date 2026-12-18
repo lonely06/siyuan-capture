@@ -113,7 +113,7 @@ docker compose exec -T siyuan-capture /app/siyuan-capture backup
 
 ## 开发与贡献
 
-项目使用 Go 1.26、SQLite 和内嵌 HTML，不需要 Node 或独立前端构建。竞态测试需在支持 `-race` 的环境运行，并安装 C 编译器；生产二进制不依赖 Cgo。入口在 [`cmd/siyuan-capture`](cmd/siyuan-capture)，业务代码在 [`internal`](internal)，管理界面在 [`web`](web)。
+项目使用 Go 1.26.12 或更高版本、SQLite 和内嵌 HTML，不需要 Node 或独立前端构建。竞态测试需在支持 `-race` 的环境运行，并安装 C 编译器；生产二进制不依赖 Cgo。入口在 [`cmd/siyuan-capture`](cmd/siyuan-capture)，业务代码在 [`internal`](internal)，管理界面在 [`web`](web)。
 
 ```bash
 go vet ./...
