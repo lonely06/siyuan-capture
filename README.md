@@ -31,7 +31,47 @@
 
 准备好 **Docker 与 Compose 2.24.0 或更新版本**、**思源笔记 3.9.0 或更新版本**、思源 API Token，以及一个已打开的目标笔记本。思源快记容器必须能访问思源内核；使用微信渠道还需要能配对 ClawBot 的手机微信（绑定页面标注 8.0.70 或更新版本）和到微信服务的出站 HTTPS。
 
-### 1. 从源码启动
+### 1. 选择启动方式
+
+#### A. 使用发布镜像（推荐，不需要构建）
+
+以已发布的 [v0.1.0](https://github.com/lonely06/siyuan-capture/releases/tag/v0.1.0) 为例。镜像为 `ghcr.io/lonely06/siyuan-capture:0.1.0`，支持 `linux/amd64` 和 `linux/arm64`。只需在新目录下载这个版本的部署文件，不必克隆源码。
+
+```bash
+mkdir siyuan-capture && cd siyuan-capture &&
+  curl -fLO https://raw.githubusercontent.com/lonely06/siyuan-capture/v0.1.0/compose.yaml &&
+  curl -fLO https://raw.githubusercontent.com/lonely06/siyuan-capture/v0.1.0/.env.example &&
+  cp .env.example .env &&
+  mkdir data
+```
+
+先看下面的「数据目录与网络」检查项，然后在该目录运行：
+
+```bash
+docker compose config -q &&
+  docker pull ghcr.io/lonely06/siyuan-capture:0.1.0 &&
+  docker image tag ghcr.io/lonely06/siyuan-capture:0.1.0 siyuan-capture:0.1.0 &&
+  docker compose up -d --no-build --pull never
+```
+
+发布镜像被标记为 Compose 在该版本中使用的本地名称 `siyuan-capture:0.1.0`，不用改 `compose.yaml` 里的镜像或构建配置。`--no-build --pull never` 只使用已准备好的本地镜像，缺少镜像会报错，不会构建或拉取。升级时按 [Releases](https://github.com/lonely06/siyuan-capture/releases) 选择明确版本，使用匹配的 Compose 与镜像标签，保留现有 `data/`、`.env` 和定制的网络设置；不使用 `latest`。
+
+#### B. 导入离线镜像（部署机无法访问 GHCR）
+
+在可联网的机器上取得上面同一版本的两个部署文件，并从 [v0.1.0 附件](https://github.com/lonely06/siyuan-capture/releases/expanded_assets/v0.1.0) 下载对应架构的离线镜像包及 `SHA256SUMS.txt`，再一起传到部署机。准备 `.env`、`data/` 和网络后，在同一目录运行（ARM64 把文件名里的 `amd64` 改为 `arm64`）：
+
+```bash
+asset=siyuan-capture_0.1.0_docker_linux_amd64.tar.gz
+grep -F "  $asset" SHA256SUMS.txt | sha256sum -c - &&
+  docker compose config -q &&
+  docker load -i "$asset" &&
+  docker image tag ghcr.io/lonely06/siyuan-capture:0.1.0 siyuan-capture:0.1.0 &&
+  docker compose up -d --no-build --pull never
+```
+
+离线包只省去部署机下载镜像这一步；服务仍需访问思源，使用微信渠道仍需访问微信。
+
+#### C. 从源码构建（用于开发或自定义）
 
 ```bash
 git clone https://github.com/lonely06/siyuan-capture.git
@@ -40,20 +80,16 @@ mkdir -p data
 cp .env.example .env
 ```
 
-- 仓库附带的 [Compose](compose.yaml) 默认从源码构建，把 `./data` 挂载到容器的 `/data`。以上是全新部署的命令，升级时保留现有 `data/` 和 `.env`。配置项见 [`.env.example`](.env.example)。
-- Linux 或飞牛 NAS 上，先把数据目录放在持久存储空间，并确保容器用户 `1000:1000` 可写。
-- 容器里的 `127.0.0.1` 指容器自己。思源也在 Docker 里时，可把两个服务接到同一个 Docker 网络，再以 `http://siyuan:6806` 这类内网地址连接（名称以你的服务配置为准）。跨主机时使用容器能访问的可信内网地址，不要把思源 API 暴露到公网。
+检查下方设置，再运行 `docker compose up -d --build`。此方式在本机编译；只是部署使用时优先选 A 或 B。
 
-配置好权限和网络后启动：
+**数据目录与网络**
 
-```bash
-docker compose config -q
-docker compose up -d --build
-```
+- [Compose](compose.yaml) 把 `./data` 挂载到容器的 `/data`。Linux 或飞牛 NAS 上使用持久存储空间，确保容器用户 `1000:1000` 可写。配置项见 [`.env.example`](.env.example)。
+- 容器内的 `127.0.0.1` 指容器自己。思源也在 Docker 里时，把两者接到同一个 Docker 网络，再用 `http://siyuan:6806` 这类内网地址（以实际服务名为准）。跨主机时使用容器可访问的可信内网地址，不要把思源 API 暴露到公网。
 
 ### 2. 登录后台并连接思源
 
-1. 在 Docker 宿主机打开 `http://127.0.0.1:8090`。默认只监听宿主机本机；在 NAS 上部署时，从另一台电脑用 `ssh -N -L 8090:127.0.0.1:8090 用户名@NAS地址` 转发，再打开同一地址，不必把端口公开。
+1. 在 Docker 宿主机打开 `http://127.0.0.1:8090`。管理端口默认绑定宿主机的回环地址。在 NAS 上部署时，从另一台电脑用 `ssh -N -L 8090:127.0.0.1:8090 用户名@NAS地址` 转发，再打开同一地址，不必把端口公开。使用 Docker Engine 28.0.0 之前的版本时，建议另外用宿主机防火墙保护此端口（[Docker 端口发布说明](https://docs.docker.com/engine/network/port-publishing/)）。
 2. 如果未预设管理员密码，首次启动会在日志里显示初始化口令。用账号 `admin` 登录后，在 **队列与维护 → 修改管理员密码** 设置自己的密码。不要分享包含初始化口令的日志。
 
    ```bash
@@ -67,12 +103,6 @@ docker compose up -d --build
 在 **渠道管理** 点击 **生成微信绑定二维码**，用手机微信扫码。如果手机要求安全 PIN，按界面提示在后台填写。默认发送者白名单只允许扫码绑定者。
 
 先发一条不含隐私的测试文字，再到思源确认它出现在目标笔记本，并在 **队列与维护** 查看投递结果。只想验证思源写入时，可以先用首页 **随手快记**，不必扫码。
-
-### 使用已发布的版本
-
-[GitHub Releases](https://github.com/lonely06/siyuan-capture/releases) 中如有已发布版本，以对应页面列出的镜像地址和附件为准。如果暂无发布，使用上面的源码方式。
-
-发布流程面向 `linux/amd64` 和 `linux/arm64`，配置为生成 GHCR 镜像、二进制包、离线镜像包和 `SHA256SUMS.txt`。使用镜像部署时，移除 Compose 服务中的 `build:` 段，把 `image:` 改为发布页所列的**具体版本或摘要**，保留数据挂载和管理端口限制。流程不会更新 `latest` 或主次版本别名。下载离线包后先按 `SHA256SUMS.txt` 核对，再用 `docker load -i 镜像包.tar.gz` 导入（替换为实际文件名）。
 
 ## 使用方式
 
