@@ -1,0 +1,319 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to build & publish (e.g. v0.1.0 or v0.2.0-rc.1)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify Tag, Version Sync & Test Gate
+    if: ${{ github.event_name == 'workflow_dispatch' || !github.event.deleted }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GOTOOLCHAIN: local
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      base_version: ${{ steps.meta.outputs.base_version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      image_repo: ${{ steps.meta.outputs.image_repo }}
+    steps:
+      - name: Parse and validate release tag
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          TAG="$(printf '%s' "$TAG" | xargs)"
+          if [[ ! "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid SemVer release tag '$TAG' (expected vX.Y.Z or vX.Y.Z-rc.N)"
+            exit 1
+          fi
+          BASE_VER="${BASH_REMATCH[1]}"
+          PRE_SUFFIX="${BASH_REMATCH[2]:-}"
+          VERSION="${TAG#v}"
+          PRERELEASE="false"
+          if [[ -n "$PRE_SUFFIX" ]]; then
+            PRERELEASE="true"
+          fi
+          {
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+            echo "base_version=$BASE_VER"
+            echo "prerelease=$PRERELEASE"
+            echo "image_repo=ghcr.io/${GITHUB_REPOSITORY,,}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check out tagged commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+          persist-credentials: false
+
+      - name: Check synchronized version declarations
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          BASE_VERSION: ${{ steps.meta.outputs.base_version }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          match_ver() {
+            local actual="$1"
+            if [[ "$actual" == "$VERSION" ]]; then
+              return 0
+            fi
+            if [[ "$PRERELEASE" == "true" && "$actual" == "$BASE_VERSION" ]]; then
+              return 0
+            fi
+            return 1
+          }
+
+          app_ver="$(sed -nE 's/^[[:space:]]*AppVersion[[:space:]]*=[[:space:]]*"([^"]+)"/\1/p' internal/config/config.go)"
+          chan_ver="$(sed -nE 's/^[[:space:]]*ChannelVersionString[[:space:]]*=[[:space:]]*"[^/]+\/siyuan-capture-([^"]+)"/\1/p' internal/channels/wechat/types.go)"
+          agent_ver="$(sed -nE 's/^[[:space:]]*BotAgentString[[:space:]]*=[[:space:]]*"siyuan-capture\/([^"]+)"/\1/p' internal/channels/wechat/types.go)"
+          docker_ver="$(sed -nE 's/.*org\.opencontainers\.image\.version="([^"]+)".*/\1/p' Dockerfile)"
+          compose_ver="$(sed -nE 's/^[[:space:]]*image:[[:space:]]*.*siyuan-capture:([^[:space:]]+)/\1/p' compose.yaml)"
+
+          for pair in \
+            "internal/config/config.go(AppVersion):$app_ver" \
+            "internal/channels/wechat/types.go(ChannelVersionString):$chan_ver" \
+            "internal/channels/wechat/types.go(BotAgentString):$agent_ver" \
+            "Dockerfile(org.opencontainers.image.version):$docker_ver" \
+            "compose.yaml(image):$compose_ver"; do
+            name="${pair%%:*}"
+            val="${pair#*:}"
+            if [[ -z "$val" ]] || ! match_ver "$val"; then
+              echo "::error::Version mismatch in $name: got '${val}', expected '${VERSION}' (prerelease base '${BASE_VERSION}')"
+              exit 1
+            fi
+          done
+          echo "All 5 version declarations match release ${VERSION}."
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run vet, race tests, govulncheck & compose config
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+          go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+          docker compose config -q
+
+  docker-publish:
+    name: Publish Multi-Arch Image to GHCR
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+      image_tags: ${{ steps.meta.outputs.tags }}
+    steps:
+      - name: Check out tagged commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.tag }}
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Generate OCI metadata & tags
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}},value=${{ needs.verify.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.verify.outputs.tag }}
+            type=raw,value=latest,enable=${{ needs.verify.outputs.prerelease == 'false' }}
+          labels: |
+            org.opencontainers.image.title=siyuan-capture
+            org.opencontainers.image.description=Lightweight self-hosted multi-channel capture service for SiYuan Note
+            org.opencontainers.image.licenses=MIT
+
+      - name: Build and push multi-arch Distroless image (linux/amd64, linux/arm64)
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha,scope=release
+          cache-to: type=gha,mode=max,scope=release
+
+      - name: Write image publish summary
+        shell: bash
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          {
+            echo "### GHCR Multi-Arch Image Published"
+            echo ""
+            echo "- **Platforms**: \`linux/amd64\`, \`linux/arm64\`"
+            echo "- **Digest**: \`${IMAGE_DIGEST}\`"
+            echo "- **Tags**:"
+            while IFS= read -r t; do
+              [[ -n "$t" ]] && echo "  - \`$t\`"
+            done <<< "$IMAGE_TAGS"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: Build Release Assets & Publish GitHub Release
+    needs:
+      - verify
+      - docker-publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - name: Check out tagged commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.tag }}
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Export offline Distroless image (linux/amd64)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          tags: ${{ needs.verify.outputs.image_repo }}:${{ needs.verify.outputs.version }}
+          labels: org.opencontainers.image.version=${{ needs.verify.outputs.version }}
+          cache-from: type=gha,scope=release
+          outputs: type=docker,dest=${{ runner.temp }}/docker-linux-amd64.tar
+
+      - name: Export offline Distroless image (linux/arm64)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/arm64
+          tags: ${{ needs.verify.outputs.image_repo }}:${{ needs.verify.outputs.version }}
+          labels: org.opencontainers.image.version=${{ needs.verify.outputs.version }}
+          cache-from: type=gha,scope=release
+          outputs: type=docker,dest=${{ runner.temp }}/docker-linux-arm64.tar
+
+      - name: Build static binaries & package release archives
+        shell: bash
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="$RUNNER_TEMP/release-assets"
+          mkdir -p "$OUT_DIR"
+
+          for arch in amd64 arm64; do
+            STAGE_DIR="$RUNNER_TEMP/pkg-linux-$arch"
+            rm -rf "$STAGE_DIR"
+            mkdir -p "$STAGE_DIR"
+
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" \
+              go build -trimpath -ldflags="-s -w" \
+              -o "$STAGE_DIR/siyuan-capture" ./cmd/siyuan-capture
+            cp README.md LICENSE .env.example "$STAGE_DIR/"
+            tar -C "$STAGE_DIR" -czf "$OUT_DIR/siyuan-capture_${VERSION}_linux_${arch}.tar.gz" .
+
+            gzip -9 -c "$RUNNER_TEMP/docker-linux-${arch}.tar" > "$OUT_DIR/siyuan-capture_${VERSION}_docker_linux_${arch}.tar.gz"
+            rm -f "$RUNNER_TEMP/docker-linux-${arch}.tar"
+          done
+
+          (cd "$OUT_DIR" && sha256sum siyuan-capture_* > SHA256SUMS.txt)
+          ls -lh "$OUT_DIR"
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+          IMAGE_DIGEST: ${{ needs.docker-publish.outputs.digest }}
+          REPO_LOWER: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="$RUNNER_TEMP/release-assets"
+          IMAGE_BASE="ghcr.io/${REPO_LOWER,,}"
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+
+          cat > "$NOTES_FILE" <<EOF
+          ## 容器镜像（多架构：\`linux/amd64\`、\`linux/arm64\`）
+
+          \`\`\`bash
+          docker pull ${IMAGE_BASE}:${VERSION}
+          \`\`\`
+
+          - **Digest**: \`${IMAGE_DIGEST}\`
+          - **离线导入（如飞牛 NAS fnOS）**：下载下方 \`siyuan-capture_${VERSION}_docker_linux_<arch>.tar.gz\` 后执行：
+            \`\`\`bash
+            gunzip -c siyuan-capture_${VERSION}_docker_linux_amd64.tar.gz | docker load
+            \`\`\`
+
+          ## 校验和
+
+          所有二进制与离线镜像归档的 SHA-256 校验和见附件 \`SHA256SUMS.txt\`。
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$OUT_DIR"/* --clobber
+          else
+            args=("$TAG" "$OUT_DIR"/* --title "$TAG" --notes-file "$NOTES_FILE" --generate-notes)
+            if [[ "$PRERELEASE" == "true" ]]; then
+              args+=(--prerelease)
+            fi
+            gh release create "${args[@]}"
+          fi

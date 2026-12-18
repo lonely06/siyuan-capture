@@ -1,0 +1,145 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'README.md'
+      - 'SECURITY.md'
+      - 'AGENTS.md'
+      - 'LICENSE'
+  pull_request:
+    branches:
+      - main
+    paths-ignore:
+      - 'README.md'
+      - 'SECURITY.md'
+      - 'AGENTS.md'
+      - 'LICENSE'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-security:
+    name: Vet, Race Test & Vulnerability Gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run unit & integration tests with race detector
+        run: go test -race -count=1 ./...
+
+      - name: Verify static cross-compilation (linux/amd64 & linux/arm64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" \
+              go build -trimpath -ldflags="-s -w" \
+              -o "$RUNNER_TEMP/siyuan-capture-linux-$arch" ./cmd/siyuan-capture
+          done
+          ls -lh "$RUNNER_TEMP"/siyuan-capture-linux-*
+
+      - name: Run govulncheck vulnerability gate
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+  docker-verify:
+    name: Compose, Multi-Arch Build & Distroless Smoke Test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate compose.yaml
+        run: docker compose config -q
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Verify multi-arch Docker build (linux/amd64, linux/arm64)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: false
+          cache-from: type=gha,scope=ci
+          cache-to: type=gha,mode=max,scope=ci
+
+      - name: Build local linux/amd64 image for smoke test
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: siyuan-capture:ci-smoke
+          cache-from: type=gha,scope=ci
+
+      - name: Smoke test hardened Distroless container
+        shell: bash
+        run: |
+          set -euo pipefail
+          DATA_DIR="$RUNNER_TEMP/smoke-data"
+          CONTAINER_NAME="siyuan-capture-smoke"
+          cleanup() {
+            docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+            sudo rm -rf "$DATA_DIR" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          mkdir -p "$DATA_DIR"
+          sudo chown 1000:1000 "$DATA_DIR"
+
+          ver_out="$(docker run --rm siyuan-capture:ci-smoke version)"
+          echo "Binary version: $ver_out"
+          [[ "$ver_out" == siyuan-capture\ v* ]]
+
+          docker run -d \
+            --name "$CONTAINER_NAME" \
+            --user 1000:1000 \
+            --read-only \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=128m \
+            -v "$DATA_DIR:/data" \
+            siyuan-capture:ci-smoke serve
+
+          healthy=0
+          for i in $(seq 1 15); do
+            if docker exec "$CONTAINER_NAME" /app/siyuan-capture healthcheck; then
+              healthy=1
+              break
+            fi
+            sleep 1
+          done
+
+          if [[ "$healthy" -ne 1 ]]; then
+            echo "Container failed healthcheck; logs:"
+            docker logs "$CONTAINER_NAME" || true
+            exit 1
+          fi
+          echo "Distroless hardened container healthcheck passed."
