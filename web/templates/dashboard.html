@@ -1,6 +1,6 @@
 {{template "layout" .}}
 {{define "content"}}
-<div class="grid grid-3" style="margin-bottom:1rem;">
+<div class="grid grid-4" style="margin-bottom:1rem;">
   <div class="card" style="margin-bottom:0;">
     <h3>核心服务 &amp; SQLite</h3>
     <div><span class="badge badge-ok"><span class="dot"></span>运行正常 (WAL)</span></div>
@@ -29,6 +29,29 @@
     {{else}}
       <div><span class="badge badge-muted"><span class="dot"></span>未绑定</span></div>
       <p class="hint" style="margin-top:0.5rem;"><a href="/channels">前往扫码绑定</a></p>
+    {{end}}
+  </div>
+
+  <div class="card" style="margin-bottom:0;">
+    <h3>Telegram Bot 渠道</h3>
+    {{if eq .TelegramState.Status "active"}}
+      <div><span class="badge badge-ok"><span class="dot"></span>长轮询监听中</span></div>
+      <p class="hint" style="margin-top:0.5rem;">Bot：{{if .TelegramState.BotUsername}}<code>@{{.TelegramState.BotUsername}}</code>{{else if .TelegramState.BotID}}<code>{{.TelegramState.BotID}}</code>{{else}}已启用{{end}}</p>
+    {{else if eq .TelegramState.Status "auth_failed"}}
+      <div><span class="badge badge-err"><span class="dot"></span>Token 失效 (401)</span></div>
+      <p class="hint" style="margin-top:0.5rem;"><a href="/channels#telegram">更新 Token</a></p>
+    {{else if eq .TelegramState.Status "conflict"}}
+      <div><span class="badge badge-err"><span class="dot"></span>多实例冲突 (409)</span></div>
+      <p class="hint" style="margin-top:0.5rem;"><a href="/channels#telegram">查看详情</a></p>
+    {{else if eq .TelegramState.Status "error"}}
+      <div><span class="badge badge-warn"><span class="dot"></span>连接异常</span></div>
+      <p class="hint" style="margin-top:0.5rem;"><a href="/channels#telegram">检查代理/网络</a></p>
+    {{else if eq .TelegramState.Status "disabled"}}
+      <div><span class="badge badge-muted"><span class="dot"></span>已停用</span></div>
+      <p class="hint" style="margin-top:0.5rem;"><a href="/channels#telegram">前往启用</a></p>
+    {{else}}
+      <div><span class="badge badge-muted"><span class="dot"></span>未配置</span></div>
+      <p class="hint" style="margin-top:0.5rem;"><a href="/channels#telegram">前往配置</a></p>
     {{end}}
   </div>
 </div>

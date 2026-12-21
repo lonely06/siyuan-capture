@@ -140,6 +140,25 @@ CREATE TABLE IF NOT EXISTS audit_events (
 CREATE INDEX IF NOT EXISTS idx_audit_events_created_at ON audit_events (created_at DESC);
 `,
 	},
+	{
+		version: 2,
+		name:    "add_telegram_accounts",
+		sql: `
+CREATE TABLE IF NOT EXISTS telegram_accounts (
+    id                 INTEGER PRIMARY KEY CHECK (id = 1),
+    bot_id             TEXT NOT NULL DEFAULT '',
+    bot_username       TEXT NOT NULL DEFAULT '',
+    bot_token          TEXT NOT NULL DEFAULT '',
+    proxy_url          TEXT NOT NULL DEFAULT '',
+    enabled            INTEGER NOT NULL DEFAULT 0,
+    allowed_users_json TEXT NOT NULL DEFAULT '[]',
+    allowed_chats_json TEXT NOT NULL DEFAULT '[]',
+    status             TEXT NOT NULL DEFAULT 'disabled' CHECK (status IN ('disabled', 'active', 'auth_failed', 'conflict', 'error')),
+    last_error         TEXT NOT NULL DEFAULT '',
+    updated_at         TEXT NOT NULL
+);
+`,
+	},
 }
 
 func runMigrations(ctx context.Context, db *sql.DB) error {

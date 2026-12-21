@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lonely06/siyuan-capture/internal/channels/telegram"
 	"github.com/lonely06/siyuan-capture/internal/channels/wechat"
 	"github.com/lonely06/siyuan-capture/internal/config"
 	"github.com/lonely06/siyuan-capture/internal/core"
@@ -26,11 +27,13 @@ type baseViewData struct {
 	CSRFToken          string
 	MustChangePassword bool
 	WeChatAuthExpired  bool
+	TelegramAlert      string
 	FlashOK            string
 	FlashErr           string
 	Runtime            config.RuntimeSettings
 	Stats              storage.DashboardStats
 	WeChatState        wechat.MonitorState
+	TelegramState      telegram.MonitorState
 }
 
 func (s *Server) buildBaseData(r *http.Request, sess *storage.Session, title, nav string) baseViewData {
@@ -42,6 +45,17 @@ func (s *Server) buildBaseData(r *http.Request, sess *storage.Session, title, na
 	if s.wxMonitor != nil {
 		wxState = s.wxMonitor.State()
 	}
+	tgState := telegram.MonitorState{Status: "unconfigured"}
+	if s.tgMonitor != nil {
+		tgState = s.tgMonitor.State()
+	}
+	tgAlert := ""
+	switch tgState.Status {
+	case "auth_failed":
+		tgAlert = "Telegram Bot Token 无效或已被吊销（401），长轮询已自动停止，请前往渠道管理更新 Token。"
+	case "conflict":
+		tgAlert = "检测到 Telegram 多实例冲突轮询（409 Conflict）：同一 Bot Token 正在被其他实例拉取，请停止冲突实例。"
+	}
 	mustChange := admin != nil && admin.MustChangePassword
 	return baseViewData{
 		PageTitle:          title,
@@ -50,11 +64,13 @@ func (s *Server) buildBaseData(r *http.Request, sess *storage.Session, title, na
 		CSRFToken:          sess.CSRFToken,
 		MustChangePassword: mustChange,
 		WeChatAuthExpired:  wxState.Status == "auth_expired",
+		TelegramAlert:      tgAlert,
 		FlashOK:            r.URL.Query().Get("ok"),
 		FlashErr:           r.URL.Query().Get("err"),
 		Runtime:            rt,
 		Stats:              stats,
 		WeChatState:        wxState,
+		TelegramState:      tgState,
 	}
 }
 
@@ -296,16 +312,31 @@ func (s *Server) handleChannels(w http.ResponseWriter, r *http.Request, sess *st
 		allowedText = strings.Join(acc.AllowedSenders, "\n")
 	}
 
+	tgAcc, _ := s.store.LoadTelegramAccount(r.Context(), s.cfg)
+	if tgAcc == nil {
+		tgAcc = &storage.TelegramAccount{Status: "disabled"}
+	}
+
 	s.renderPage(w, "channels", struct {
 		baseViewData
-		WeChatAccount      *storage.WeChatAccount
-		BindSnap           wechat.BindingSnapshot
-		AllowedSendersText string
+		WeChatAccount            *storage.WeChatAccount
+		BindSnap                 wechat.BindingSnapshot
+		AllowedSendersText       string
+		TelegramAccount          *storage.TelegramAccount
+		MaskedTelegramToken      string
+		MaskedTelegramProxy      string
+		TelegramAllowedUsersText string
+		TelegramAllowedChatsText string
 	}{
-		baseViewData:       base,
-		WeChatAccount:      acc,
-		BindSnap:           snap,
-		AllowedSendersText: allowedText,
+		baseViewData:             base,
+		WeChatAccount:            acc,
+		BindSnap:                 snap,
+		AllowedSendersText:       allowedText,
+		TelegramAccount:          tgAcc,
+		MaskedTelegramToken:      security.MaskSecret(tgAcc.BotToken),
+		MaskedTelegramProxy:      security.MaskProxyURL(tgAcc.ProxyURL),
+		TelegramAllowedUsersText: strings.Join(tgAcc.AllowedUsers, "\n"),
+		TelegramAllowedChatsText: strings.Join(tgAcc.AllowedChats, "\n"),
 	})
 }
 
@@ -400,6 +431,202 @@ func (s *Server) handleWeChatWhitelist(w http.ResponseWriter, r *http.Request, s
 		return
 	}
 	redirectWithFlash(w, r, "/channels", fmt.Sprintf("已更新微信白名单（共 %d 个允许发送者）", len(senders)), "")
+}
+
+func (s *Server) handleTelegramSave(w http.ResponseWriter, r *http.Request, sess *storage.Session) {
+	ctx := r.Context()
+	acc, err := s.store.LoadTelegramAccount(ctx, s.cfg)
+	if err != nil {
+		redirectWithFlash(w, r, "/channels#telegram", "", "加载 Telegram 配置失败: "+security.RedactString(err.Error()))
+		return
+	}
+
+	updateToken := false
+	if newTok := strings.TrimSpace(r.FormValue("telegram_token")); newTok != "" && !acc.TokenFromEnv {
+		if err := telegram.ValidateBotTokenFormat(newTok); err != nil {
+			redirectWithFlash(w, r, "/channels#telegram", "", err.Error())
+			return
+		}
+		if newBotID := telegram.ExtractBotIDFromToken(newTok); newBotID != "" && newBotID != acc.BotID {
+			acc.BotID = newBotID
+			acc.BotUsername = ""
+		}
+		acc.BotToken = newTok
+		updateToken = true
+	}
+
+	updateProxy := false
+	if !acc.ProxyFromEnv {
+		if r.FormValue("clear_proxy") == "1" {
+			acc.ProxyURL = ""
+			updateProxy = true
+		} else if newProxy := strings.TrimSpace(r.FormValue("telegram_proxy")); newProxy != "" {
+			if _, err := security.ValidateProxyURL(newProxy); err != nil {
+				redirectWithFlash(w, r, "/channels#telegram", "", "Telegram 代理地址无效: "+err.Error())
+				return
+			}
+			acc.ProxyURL = newProxy
+			updateProxy = true
+		}
+	}
+
+	users, err := parseNumericIDList(r.FormValue("allowed_users"), true)
+	if err != nil {
+		redirectWithFlash(w, r, "/channels#telegram", "", "Telegram 用户白名单无效："+err.Error())
+		return
+	}
+	chats, err := parseNumericIDList(r.FormValue("allowed_chats"), false)
+	if err != nil {
+		redirectWithFlash(w, r, "/channels#telegram", "", "Telegram 群组白名单无效："+err.Error())
+		return
+	}
+	acc.AllowedUsers = users
+	acc.AllowedChats = chats
+	acc.Enabled = r.FormValue("enabled") == "1"
+
+	if acc.Enabled && strings.TrimSpace(acc.BotToken) == "" {
+		redirectWithFlash(w, r, "/channels#telegram", "", "请先填写 Telegram Bot Token（或通过环境变量注入）后再启用长轮询")
+		return
+	}
+	if acc.Enabled {
+		acc.Status = "active"
+	} else {
+		acc.Status = "disabled"
+	}
+	acc.LastError = ""
+
+	if err := s.store.SaveTelegramAccount(ctx, *acc, updateToken, updateProxy); err != nil {
+		redirectWithFlash(w, r, "/channels#telegram", "", "保存 Telegram 配置失败: "+security.RedactString(err.Error()))
+		return
+	}
+	_ = s.store.AddAuditEvent(ctx, "telegram_settings_updated", "telegram", "admin",
+		fmt.Sprintf("enabled=%v token_updated=%v proxy_updated=%v users=%d chats=%d",
+			acc.Enabled, updateToken, updateProxy, len(users), len(chats)))
+
+	if s.tgMonitor != nil {
+		if err := s.tgMonitor.Reload(context.Background()); err != nil {
+			redirectWithFlash(w, r, "/channels#telegram", "", "配置已保存，但启动 Telegram 轮询失败: "+security.RedactString(err.Error()))
+			return
+		}
+	}
+	if acc.Enabled && len(users) == 0 {
+		redirectWithFlash(w, r, "/channels#telegram", "Telegram 配置已保存并启动（当前用户白名单为空：按 Fail-Closed 策略将拒绝全部入站消息）", "")
+		return
+	}
+	redirectWithFlash(w, r, "/channels#telegram", "Telegram 渠道配置已保存", "")
+}
+
+func (s *Server) handleTelegramTest(w http.ResponseWriter, r *http.Request, sess *storage.Session) {
+	ctx := r.Context()
+	acc, err := s.store.LoadTelegramAccount(ctx, s.cfg)
+	if err != nil || acc == nil || strings.TrimSpace(acc.BotToken) == "" {
+		redirectWithFlash(w, r, "/channels#telegram", "", "请先填写并保存 Telegram Bot Token 后再测试连接")
+		return
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	var (
+		user *telegram.User
+		wh   *telegram.WebhookInfo
+	)
+	if s.tgMonitor != nil {
+		user, wh, err = s.tgMonitor.TestConnection(probeCtx, acc.BotToken, acc.ProxyURL)
+	} else {
+		var cli *telegram.Client
+		cli, err = telegram.NewClient(acc.ProxyURL)
+		if err == nil {
+			user, err = cli.GetMe(probeCtx, acc.BotToken)
+			if err == nil {
+				wh, _ = cli.GetWebhookInfo(probeCtx, acc.BotToken)
+			}
+		}
+	}
+	if err != nil {
+		redirectWithFlash(w, r, "/channels#telegram", "", "Telegram 连接测试失败: "+security.RedactString(err.Error()))
+		return
+	}
+
+	botID := strconv.FormatInt(user.ID, 10)
+	curStatus := acc.Status
+	if curStatus == "" {
+		curStatus = "disabled"
+	}
+	_ = s.store.UpdateTelegramRuntimeState(ctx, curStatus, "", botID, user.Username)
+	_ = s.store.AddAuditEvent(ctx, "telegram_connection_tested", "telegram", "admin",
+		fmt.Sprintf("bot_id=%s username=%s", botID, user.Username))
+
+	msg := fmt.Sprintf("Telegram 连接测试成功！Bot：@%s（ID：%s）", user.Username, botID)
+	if wh != nil && strings.TrimSpace(wh.URL) != "" {
+		msg += "；检测到该 Bot 当前挂载了 Webhook，启用长轮询后将自动安全解除（保留未收消息）"
+	}
+	redirectWithFlash(w, r, "/channels#telegram", msg, "")
+}
+
+func (s *Server) handleTelegramToggle(w http.ResponseWriter, r *http.Request, sess *storage.Session) {
+	ctx := r.Context()
+	acc, err := s.store.LoadTelegramAccount(ctx, s.cfg)
+	if err != nil {
+		redirectWithFlash(w, r, "/channels#telegram", "", "读取 Telegram 配置失败: "+security.RedactString(err.Error()))
+		return
+	}
+	wantEnable := r.FormValue("enable") == "1"
+	if wantEnable && strings.TrimSpace(acc.BotToken) == "" {
+		redirectWithFlash(w, r, "/channels#telegram", "", "尚未配置 Telegram Bot Token，无法启动监听")
+		return
+	}
+	acc.Enabled = wantEnable
+	if wantEnable {
+		acc.Status = "active"
+	} else {
+		acc.Status = "disabled"
+	}
+	acc.LastError = ""
+
+	if err := s.store.SaveTelegramAccount(ctx, *acc, false, false); err != nil {
+		redirectWithFlash(w, r, "/channels#telegram", "", "更新 Telegram 启停状态失败: "+security.RedactString(err.Error()))
+		return
+	}
+	_ = s.store.AddAuditEvent(ctx, "telegram_toggled", "telegram", "admin", fmt.Sprintf("enabled=%v", wantEnable))
+
+	if s.tgMonitor != nil {
+		if err := s.tgMonitor.Reload(context.Background()); err != nil {
+			redirectWithFlash(w, r, "/channels#telegram", "", "切换 Telegram 状态失败: "+security.RedactString(err.Error()))
+			return
+		}
+	}
+	if wantEnable {
+		redirectWithFlash(w, r, "/channels#telegram", "已启动 Telegram Bot 长轮询监听", "")
+		return
+	}
+	redirectWithFlash(w, r, "/channels#telegram", "已停用 Telegram Bot 长轮询监听", "")
+}
+
+func parseNumericIDList(raw string, positiveOnly bool) ([]string, error) {
+	replaced := strings.NewReplacer(",", "\n", ";", "\n", " ", "\n", "\t", "\n").Replace(raw)
+	lines := strings.Split(replaced, "\n")
+	out := make([]string, 0, len(lines))
+	seen := make(map[string]bool)
+	for _, line := range lines {
+		s := strings.TrimSpace(line)
+		if s == "" {
+			continue
+		}
+		id, err := strconv.ParseInt(s, 10, 64)
+		if err != nil || id == 0 || (positiveOnly && id < 0) {
+			if positiveOnly {
+				return nil, fmt.Errorf("%q 不是有效的正整数用户 ID（请填写数字 from.id，而非 @用户名）", s)
+			}
+			return nil, fmt.Errorf("%q 不是有效的数字群组 Chat ID（如 -1001234567890）", s)
+		}
+		norm := strconv.FormatInt(id, 10)
+		if !seen[norm] {
+			seen[norm] = true
+			out = append(out, norm)
+		}
+	}
+	return out, nil
 }
 
 // --- 3. SiYuan & Routing ---

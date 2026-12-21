@@ -2,8 +2,13 @@ package security
 
 import (
 	"bytes"
+	"context"
+	"encoding/binary"
+	"io"
 	"log/slog"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -207,5 +212,162 @@ func TestLoginRateLimiter(t *testing.T) {
 	now = now.Add(6 * time.Minute)
 	if !rl.Allow("10.0.0.2") {
 		t.Fatalf("window expiry should restore access")
+	}
+}
+
+func TestTelegramSSRFProxyAndRedaction(t *testing.T) {
+	if _, err := ValidateTelegramURL("https://api.telegram.org/bot123456:ABCDEF_xyz/getMe"); err != nil {
+		t.Fatalf("expected valid Telegram URL, got %v", err)
+	}
+	for _, bad := range []string{
+		"http://api.telegram.org/bot123:abc/getMe",
+		"https://api.telegram.org:8443/bot123:abc/getMe",
+		"https://user:pass@api.telegram.org/bot123:abc/getMe",
+		"https://api.telegram.org.evil.com/bot123:abc/getMe",
+		"https://127.0.0.1/bot123:abc/getMe",
+	} {
+		if _, err := ValidateTelegramURL(bad); err == nil {
+			t.Fatalf("expected ValidateTelegramURL to block %q", bad)
+		}
+	}
+
+	if got := MaskProxyURL("socks5://alice:s3cr3t@127.0.0.1:1080"); got != "socks5://****@127.0.0.1:1080" {
+		t.Fatalf("unexpected MaskProxyURL: %q", got)
+	}
+	if got := MaskProxyURL("http://192.168.1.2:7890"); got != "http://192.168.1.2:7890" {
+		t.Fatalf("unexpected MaskProxyURL without auth: %q", got)
+	}
+	for _, badProxy := range []string{"ftp://127.0.0.1:21", "socks5://127.0.0.1:99999", "http://127.0.0.1:7890/path"} {
+		if _, err := ValidateProxyURL(badProxy); err == nil {
+			t.Fatalf("expected ValidateProxyURL to reject %q", badProxy)
+		}
+	}
+
+	redacted := RedactString("failed https://api.telegram.org/bot99999:SECRET_NO_SLASH via socks5://alice:proxy_pw_99@127.0.0.1:1080")
+	for _, secret := range []string{"99999:SECRET_NO_SLASH", "proxy_pw_99", "alice:"} {
+		if strings.Contains(redacted, secret) {
+			t.Fatalf("secret %q leaked in RedactString: %s", secret, redacted)
+		}
+	}
+
+	// 启动本地 HTTP 后端，验证纯标准库 SOCKS5（含 RFC 1929 用户名密码与 ATYP=0x03 域名透传）
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("proxied-ok"))
+	}))
+	defer backend.Close()
+	backendAddr := strings.TrimPrefix(backend.URL, "http://")
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock socks5: %v", err)
+	}
+	defer ln.Close()
+
+	seenDomainCh := make(chan string, 1)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				var greet [2]byte
+				if _, err := io.ReadFull(conn, greet[:]); err != nil || greet[0] != 0x05 {
+					return
+				}
+				methods := make([]byte, greet[1])
+				if _, err := io.ReadFull(conn, methods); err != nil {
+					return
+				}
+				_, _ = conn.Write([]byte{0x05, 0x02})
+				var ahdr [2]byte
+				if _, err := io.ReadFull(conn, ahdr[:]); err != nil || ahdr[0] != 0x01 {
+					return
+				}
+				uBuf := make([]byte, ahdr[1])
+				if _, err := io.ReadFull(conn, uBuf); err != nil {
+					return
+				}
+				var pLen [1]byte
+				if _, err := io.ReadFull(conn, pLen[:]); err != nil {
+					return
+				}
+				pBuf := make([]byte, pLen[0])
+				if _, err := io.ReadFull(conn, pBuf); err != nil {
+					return
+				}
+				if string(uBuf) != "u1" || string(pBuf) != "p1" {
+					_, _ = conn.Write([]byte{0x01, 0x01})
+					return
+				}
+				_, _ = conn.Write([]byte{0x01, 0x00})
+
+				var reqHdr [4]byte
+				if _, err := io.ReadFull(conn, reqHdr[:]); err != nil || reqHdr[1] != 0x01 {
+					return
+				}
+				if reqHdr[3] == 0x03 {
+					var dLen [1]byte
+					_, _ = io.ReadFull(conn, dLen[:])
+					dom := make([]byte, dLen[0])
+					_, _ = io.ReadFull(conn, dom)
+					var port [2]byte
+					_, _ = io.ReadFull(conn, port[:])
+					select {
+					case seenDomainCh <- string(dom):
+					default:
+					}
+				} else if reqHdr[3] == 0x01 {
+					var rest [6]byte
+					_, _ = io.ReadFull(conn, rest[:])
+				}
+				reply := []byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0}
+				binary.BigEndian.PutUint16(reply[8:10], 0)
+				_, _ = conn.Write(reply)
+
+				up, err := net.Dial("tcp", backendAddr)
+				if err != nil {
+					return
+				}
+				defer up.Close()
+				go func() { _, _ = io.Copy(up, conn) }()
+				_, _ = io.Copy(conn, up)
+			}(c)
+		}
+	}()
+
+	cli, err := NewSafeProxiedExternalHTTPClient("socks5://u1:p1@"+ln.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatalf("NewSafeProxiedExternalHTTPClient socks5: %v", err)
+	}
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://api.telegram.org/ping", nil)
+	resp, err := cli.Do(req)
+	if err != nil {
+		t.Fatalf("socks5 request failed: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(body) != "proxied-ok" {
+		t.Fatalf("unexpected socks5 response: %q", string(body))
+	}
+	select {
+	case dom := <-seenDomainCh:
+		if dom != "api.telegram.org" {
+			t.Fatalf("expected ATYP=0x03 domain api.telegram.org, got %q", dom)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("mock socks5 did not observe ATYP=0x03 domain request")
+	}
+
+	badCli, err := NewSafeProxiedExternalHTTPClient("socks5://u1:wrong_pass_secret@"+ln.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatalf("NewSafeProxiedExternalHTTPClient bad socks5: %v", err)
+	}
+	reqBad, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://api.telegram.org/ping", nil)
+	if _, err := badCli.Do(reqBad); err == nil {
+		t.Fatalf("expected socks5 auth failure")
+	} else if strings.Contains(err.Error(), "wrong_pass_secret") {
+		t.Fatalf("socks5 password leaked in error: %v", err)
 	}
 }

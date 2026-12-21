@@ -17,6 +17,8 @@ var (
 	// WeChatAllowedHostSuffixes defines the strict HTTPS host allowlist for WeChat iLink & CDN.
 	WeChatAllowedHostSuffixes = []string{".weixin.qq.com"}
 	WeChatAllowedExactHosts   = []string{"ilinkai.weixin.qq.com", "novac2c.cdn.weixin.qq.com"}
+	// TelegramAllowedExactHosts 将 Telegram 官方 API 与文件下载严格锁定至 api.telegram.org。
+	TelegramAllowedExactHosts = []string{"api.telegram.org"}
 )
 
 var blockedPrefixes []netip.Prefix
@@ -115,6 +117,28 @@ func ValidateWeChatURL(rawURL string) (*url.URL, error) {
 	}
 	if port := u.Port(); port != "" && port != "443" {
 		return nil, fmt.Errorf("non-443 port %q is forbidden for WeChat endpoints", port)
+	}
+	return u, nil
+}
+
+// ValidateTelegramURL 校验目标请求严格锁定至 https://api.telegram.org:443 且不含 userinfo。
+func ValidateTelegramURL(rawURL string) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return nil, fmt.Errorf("invalid telegram url: %w", err)
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return nil, fmt.Errorf("blocked non-HTTPS scheme %q for Telegram endpoint", u.Scheme)
+	}
+	if u.User != nil {
+		return nil, errors.New("userinfo in Telegram URL is forbidden")
+	}
+	host := u.Hostname()
+	if !IsAllowedHost(host, TelegramAllowedExactHosts, nil) {
+		return nil, fmt.Errorf("host %q is not in api.telegram.org allowlist", host)
+	}
+	if port := u.Port(); port != "" && port != "443" {
+		return nil, fmt.Errorf("non-443 port %q is forbidden for Telegram endpoints", port)
 	}
 	return u, nil
 }

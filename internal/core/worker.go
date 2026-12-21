@@ -30,6 +30,19 @@ type ReplySender interface {
 	SendReply(ctx context.Context, accountID, toUserID, contextToken, text string) error
 }
 
+// ChannelReplySender 按来源渠道发送解耦回执（支持携带完整消息元数据，如 Telegram chat_id/message_id）。
+type ChannelReplySender interface {
+	SendMessageReply(ctx context.Context, msg storage.Message, text string) error
+}
+
+type legacyReplySenderAdapter struct {
+	rs ReplySender
+}
+
+func (a legacyReplySenderAdapter) SendMessageReply(ctx context.Context, msg storage.Message, text string) error {
+	return a.rs.SendReply(ctx, msg.AccountID, msg.SenderID, msg.ContextToken, text)
+}
+
 // SiYuanClientFactory creates a SiYuan client for the active runtime settings.
 type SiYuanClientFactory func(rt config.RuntimeSettings) (*siyuan.Client, error)
 
@@ -40,9 +53,10 @@ type Worker struct {
 	stager        *media.Stager
 	baseCfg       *config.Config
 	newSiYuan     SiYuanClientFactory
-	customFactory bool
-	replySend     ReplySender
-	logger        *slog.Logger
+	customFactory   bool
+	replySend       ReplySender
+	channelRepliers map[string]ChannelReplySender
+	logger          *slog.Logger
 
 	wakeCh chan struct{}
 
@@ -73,15 +87,20 @@ func NewWorker(
 			return siyuan.NewClient(rt.SiYuanURL, rt.SiYuanToken, caFile)
 		}
 	}
+	repliers := make(map[string]ChannelReplySender)
+	if replySend != nil {
+		repliers["wechat"] = legacyReplySenderAdapter{rs: replySend}
+	}
 	return &Worker{
-		store:         store,
-		stager:        stager,
-		baseCfg:       baseCfg,
-		newSiYuan:     newSiYuan,
-		customFactory: customFactory,
-		replySend:     replySend,
-		logger:        logger,
-		wakeCh:        make(chan struct{}, 1),
+		store:           store,
+		stager:          stager,
+		baseCfg:         baseCfg,
+		newSiYuan:       newSiYuan,
+		customFactory:   customFactory,
+		replySend:       replySend,
+		channelRepliers: repliers,
+		logger:          logger,
+		wakeCh:          make(chan struct{}, 1),
 	}
 }
 
@@ -121,6 +140,28 @@ func (w *Worker) getSiYuanClient(rt config.RuntimeSettings) (*siyuan.Client, err
 func (w *Worker) SetReplySender(rs ReplySender) {
 	w.mu.Lock()
 	w.replySend = rs
+	if w.channelRepliers == nil {
+		w.channelRepliers = make(map[string]ChannelReplySender)
+	}
+	if rs != nil {
+		w.channelRepliers["wechat"] = legacyReplySenderAdapter{rs: rs}
+	} else {
+		delete(w.channelRepliers, "wechat")
+	}
+	w.mu.Unlock()
+}
+
+// RegisterChannelReplySender 为指定渠道注册解耦回执发送器（如 "telegram"）。
+func (w *Worker) RegisterChannelReplySender(channel string, sender ChannelReplySender) {
+	w.mu.Lock()
+	if w.channelRepliers == nil {
+		w.channelRepliers = make(map[string]ChannelReplySender)
+	}
+	if sender != nil {
+		w.channelRepliers[channel] = sender
+	} else {
+		delete(w.channelRepliers, channel)
+	}
 	w.mu.Unlock()
 }
 
@@ -363,8 +404,11 @@ func (w *Worker) deliverMessage(ctx, stateCtx context.Context, msg *storage.Mess
 		blockID = siyuan.GenerateNodeID(msg.CreatedAt)
 	}
 	sourceLabel := "快记"
-	if msg.Channel == "wechat" {
+	switch msg.Channel {
+	case "wechat":
 		sourceLabel = "微信"
+	case "telegram":
+		sourceLabel = "Telegram"
 	}
 	renderedMD := siyuan.RenderCaptureBlock(siyuan.RenderParams{
 		BlockID:      blockID,
@@ -554,12 +598,18 @@ func blockAttrsMatch(attrs map[string]string, msg *storage.Message) bool {
 	return attrs["id"] == msg.SiYuanBlockID
 }
 
-// DispatchReplies sends decoupled WeChat receipts for completed/failed messages without ever affecting note write status!
+// DispatchReplies sends decoupled channel receipts for completed/failed messages without ever affecting note write status!
 func (w *Worker) DispatchReplies(ctx context.Context) {
 	w.mu.Lock()
-	rs := w.replySend
+	repliers := make(map[string]ChannelReplySender, len(w.channelRepliers))
+	for k, v := range w.channelRepliers {
+		repliers[k] = v
+	}
+	if _, ok := repliers["wechat"]; !ok && w.replySend != nil {
+		repliers["wechat"] = legacyReplySenderAdapter{rs: w.replySend}
+	}
 	w.mu.Unlock()
-	if rs == nil {
+	if len(repliers) == 0 {
 		return
 	}
 	pending, err := w.store.ListPendingReplies(ctx, 20)
@@ -569,6 +619,10 @@ func (w *Worker) DispatchReplies(ctx context.Context) {
 	for _, msg := range pending {
 		if ctx.Err() != nil {
 			return
+		}
+		sender, ok := repliers[msg.Channel]
+		if !ok || sender == nil {
+			continue
 		}
 		replyText := strings.TrimSpace(msg.ReplyText)
 		if replyText == "" {
@@ -580,13 +634,13 @@ func (w *Worker) DispatchReplies(ctx context.Context) {
 			}
 		}
 
-		sendErr := rs.SendReply(ctx, msg.AccountID, msg.SenderID, msg.ContextToken, replyText)
+		sendErr := sender.SendMessageReply(ctx, msg, replyText)
 		if sendErr == nil {
 			_ = w.store.UpdateReplyStatus(ctx, msg.ID, storage.ReplySent, "")
 		} else {
 			// Strictly decoupled: NEVER roll back or re-trigger SiYuan note write!
 			w.logger.Warn("decoupled channel reply failed (note write state preserved)",
-				"msg_id", msg.ID, "status", msg.Status, "err", sendErr)
+				"channel", msg.Channel, "msg_id", msg.ID, "status", msg.Status, "err", sendErr)
 			_ = w.store.UpdateReplyStatus(ctx, msg.ID, storage.ReplyFailed, sendErr.Error())
 		}
 	}

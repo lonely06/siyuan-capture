@@ -129,6 +129,23 @@ type WeChatAccount struct {
 	UpdatedAt      time.Time
 }
 
+// TelegramAccount 保存 Telegram Bot 渠道配置、白名单与运行状态。
+// 当凭据由环境变量或 Docker Secrets 注入时，数据库对应字段保持为空，不落盘敏感明文。
+type TelegramAccount struct {
+	BotID        string   // Telegram 数字 Bot ID，用作 messages/channel_cursors 的 account_id
+	BotUsername  string   // 不含前导 @ 的机器人用户名
+	BotToken     string   // 内存明文；非 env 注入时经 SecretBox 封装落库
+	TokenFromEnv bool     // 是否由 SIYUAN_CAPTURE_TELEGRAM_TOKEN(_FILE) 注入
+	ProxyURL     string   // 独立代理地址（http/https/socks5/socks5h），内存明文
+	ProxyFromEnv bool     // 是否由 SIYUAN_CAPTURE_TELEGRAM_PROXY(_FILE) 注入
+	Enabled      bool     // 独立长轮询启停开关
+	AllowedUsers []string // 严格 Fail-Closed 的数字用户白名单（from.id）
+	AllowedChats []string // 群组场景额外校验的数字会话白名单（chat.id）
+	Status       string   // disabled, active, auth_failed, conflict, error
+	LastError    string
+	UpdatedAt    time.Time
+}
+
 // AuditEvent represents a sanitized security/operational audit record.
 type AuditEvent struct {
 	ID        int64

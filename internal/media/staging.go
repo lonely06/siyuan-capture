@@ -32,6 +32,8 @@ type StageRequest struct {
 	MaxBytes     int64
 	DurationMS   int
 	Transcript   string
+	HTTPClient   *http.Client      // 可选渠道隔离客户端（如 Telegram 独立代理连接池）
+	ValidateURL  func(string) error // 可选渠道 URL 白名单校验器（默认使用微信白名单）
 }
 
 // StagedFile holds verified metadata for a file saved safely under /data/staging/.
@@ -122,7 +124,11 @@ func (s *Stager) CurrentUsageBytes() (int64, error) {
 // StageFromURL downloads encrypted/plaintext media, enforces SSRF/size/disk quotas,
 // decrypts streaming AES-128-ECB, transcodes SILK voice to WAV via wazero, and saves with a random UUID name.
 func (s *Stager) StageFromURL(ctx context.Context, req StageRequest) (*StagedFile, error) {
-	if err := s.validateURL(req.URL); err != nil {
+	validator := s.validateURL
+	if req.ValidateURL != nil {
+		validator = req.ValidateURL
+	}
+	if err := validator(req.URL); err != nil {
 		return nil, fmt.Errorf("blocked media url: %w", err)
 	}
 	if req.MaxBytes <= 0 {
@@ -144,7 +150,11 @@ func (s *Stager) StageFromURL(ctx context.Context, req StageRequest) (*StagedFil
 	if err != nil {
 		return nil, fmt.Errorf("create media request: %w", err)
 	}
-	resp, err := s.httpClient.Do(httpReq)
+	hc := s.httpClient
+	if req.HTTPClient != nil {
+		hc = req.HTTPClient
+	}
+	resp, err := hc.Do(httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("download media: %w", err)
 	}
@@ -184,8 +194,52 @@ func (s *Stager) StageFromURL(ctx context.Context, req StageRequest) (*StagedFil
 		return nil, fmt.Errorf("media MD5 mismatch: got %s, expected %s", md5Hex, req.ExpectedMD5)
 	}
 
-	// Re-check disk quota atomically under lock before finalizing (prevents concurrent TOCTOU over-allocation).
+	// 语音附件优先检查文件头：非 SILK 的标准浏览器音频（如 Telegram .ogg/.mp3/.m4a）直接落盘直通，
+	// 避免把大音频整文件读入内存或触发 Wasm 沙箱；仅 SILK 或未知音频才交由 stageVoicePayload 处理。
 	if req.Kind == "voice" {
+		hdr := readFileHeader(tmpPath, 16)
+		if !IsSilkHeader(hdr) {
+			if ext, mime, ok := DetectAudioFormat(hdr); ok {
+				finalName := uuid + ext
+				finalPath := filepath.Join(s.stagingDir, finalName)
+				s.mu.Lock()
+				curUsage, usageErr := s.CurrentUsageBytes()
+				if usageErr != nil {
+					s.mu.Unlock()
+					_ = os.Remove(tmpPath)
+					return nil, fmt.Errorf("measure staging usage: %w", usageErr)
+				}
+				if s.maxStagingBytes > 0 && curUsage > s.maxStagingBytes {
+					s.mu.Unlock()
+					_ = os.Remove(tmpPath)
+					return nil, fmt.Errorf("%w (%d > %d)", ErrStagingQuotaExceeded, curUsage, s.maxStagingBytes)
+				}
+				if err := os.Rename(tmpPath, finalPath); err != nil {
+					s.mu.Unlock()
+					_ = os.Remove(tmpPath)
+					return nil, fmt.Errorf("finalize staged audio: %w", err)
+				}
+				_ = os.Chmod(finalPath, 0o600)
+				s.mu.Unlock()
+
+				origName := SanitizeFilename(req.OriginalName, ext)
+				if origName == "" {
+					origName = "voice-" + uuid[:8] + ext
+				} else if !strings.HasSuffix(strings.ToLower(origName), ext) {
+					origName = strings.TrimSuffix(origName, filepath.Ext(origName)) + ext
+				}
+				return &StagedFile{
+					OriginalName:    origName,
+					StoredFilename:  finalName,
+					MimeType:        mime,
+					SizeBytes:       written,
+					SHA256:          shaHex,
+					DurationMS:      req.DurationMS,
+					Transcript:      strings.TrimSpace(req.Transcript),
+					TranscodeStatus: "passthrough",
+				}, nil
+			}
+		}
 		rawVoice, readErr := os.ReadFile(tmpPath)
 		_ = os.Remove(tmpPath)
 		if readErr != nil {

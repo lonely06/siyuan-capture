@@ -30,19 +30,24 @@ var sensitiveKeyNames = map[string]bool{
 	"encrypted_query_param": true,
 	"encrypt_query_param": true,
 	"x-wechat-uin":        true,
+	"telegram_token":      true,
+	"telegram_proxy":      true,
+	"proxy_url":           true,
 }
 
 var redactionPatterns = []*regexp.Regexp{
 	// Authorization Bearer / Token headers inside log messages
 	regexp.MustCompile(`(?i)(Bearer|Token)\s+[A-Za-z0-9._\-+/=]{4,}`),
 	// JSON secret fields
-	regexp.MustCompile(`"(bot_token|context_token|aes_key|aeskey|password|siyuan_token|api_token|verify_code|qrcode|qrcode_img_content|encrypt_query_param|encrypted_query_param)"\s*:\s*"[^"]*"`),
+	regexp.MustCompile(`"(bot_token|context_token|aes_key|aeskey|password|siyuan_token|api_token|telegram_token|telegram_proxy|proxy_url|verify_code|qrcode|qrcode_img_content|encrypt_query_param|encrypted_query_param)"\s*:\s*"[^"]*"`),
 	// local_token_list JSON array
 	regexp.MustCompile(`"local_token_list"\s*:\s*\[[^\]]*\]`),
-	// Telegram bot token URL paths
-	regexp.MustCompile(`/bot[0-9]+:[A-Za-z0-9_\-]+/`),
+	// Telegram bot token URL paths（同时覆盖带尾斜杠与无尾斜杠形态）
+	regexp.MustCompile(`/bot[0-9]+:[A-Za-z0-9_\-]+`),
 	// Sensitive URL query params
 	regexp.MustCompile(`(?i)([?&](?:verify_code|qrcode|encrypted_query_param|encrypt_query_param|token|bot_token|access_token)=)[^&\s"']+`),
+	// Proxy or HTTP URL embedded credentials (scheme://user:pass@host)
+	regexp.MustCompile(`(?i)\b(https?|socks5h?)://[^/\s"'@]+@`),
 }
 
 // RedactString scrubs credentials, tokens, and sensitive query parameters from any log string.
@@ -54,8 +59,9 @@ func RedactString(s string) string {
 	out = redactionPatterns[0].ReplaceAllString(out, "$1 [REDACTED]")
 	out = redactionPatterns[1].ReplaceAllString(out, `"$1":"[REDACTED]"`)
 	out = redactionPatterns[2].ReplaceAllString(out, `"local_token_list":["[REDACTED]"]`)
-	out = redactionPatterns[3].ReplaceAllString(out, `/bot[REDACTED]/`)
+	out = redactionPatterns[3].ReplaceAllString(out, `/bot[REDACTED]`)
 	out = redactionPatterns[4].ReplaceAllString(out, `${1}[REDACTED]`)
+	out = redactionPatterns[5].ReplaceAllString(out, `$1://[REDACTED]@`)
 	return out
 }
 

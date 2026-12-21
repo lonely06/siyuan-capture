@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/lonely06/siyuan-capture/internal/channels/telegram"
 	"github.com/lonely06/siyuan-capture/internal/channels/wechat"
 	"github.com/lonely06/siyuan-capture/internal/config"
 	"github.com/lonely06/siyuan-capture/internal/core"
@@ -189,6 +190,17 @@ func runServe() error {
 	}, logger)
 	worker.SetReplySender(wxMonitor)
 
+	tgMonitor := telegram.NewMonitor(nil, store, stager, cfg, telegram.MonitorHooks{
+		LoadSettings: func(ctx context.Context) (config.RuntimeSettings, error) {
+			return store.LoadRuntimeSettings(ctx, cfg)
+		},
+		RouteText:     core.RouteText,
+		FormatStatus:  worker.FormatStatusText,
+		FormatHelp:    core.FormatHelpText,
+		NotifyNewWork: worker.Wake,
+	}, logger)
+	worker.RegisterChannelReplySender("telegram", tgMonitor)
+
 	wxBinder := wechat.NewBindingManager(wxClient, store, logger, func(acc storage.WeChatAccount) {
 		wxMonitor.StartAccount(rootCtx, acc)
 	})
@@ -201,6 +213,7 @@ func runServe() error {
 		Worker:    worker,
 		WxBinder:  wxBinder,
 		WxMonitor: wxMonitor,
+		TgMonitor: tgMonitor,
 		Logger:    logger,
 	})
 	if err != nil {
@@ -224,6 +237,9 @@ func runServe() error {
 
 	if err := wxMonitor.StartIfBound(rootCtx); err != nil {
 		logger.Warn("start persisted wechat monitor warning", "err", err)
+	}
+	if err := tgMonitor.StartIfEnabled(rootCtx); err != nil {
+		logger.Warn("start persisted telegram monitor warning", "err", err)
 	}
 
 	// Start HTTP server
@@ -253,9 +269,10 @@ func runServe() error {
 	}
 
 	// Graceful shutdown sequence (runs on BOTH signal and unexpected HTTP error before closing SQLite):
-	// 1. Cancel WeChat binding + long-polling (with best-effort 2s notifyStop)
+	// 1. Cancel WeChat binding + long-polling (with best-effort 2s notifyStop) and Telegram polling
 	wxBinder.Cancel()
 	wxMonitor.Stop()
+	tgMonitor.Stop()
 
 	// 2. Stop accepting new HTTP requests
 	httpShutdownCtx, cancelHTTP := context.WithTimeout(context.Background(), 5*time.Second)

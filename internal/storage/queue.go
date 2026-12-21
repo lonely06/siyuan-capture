@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/lonely06/siyuan-capture/internal/config"
 	"github.com/lonely06/siyuan-capture/internal/security"
 )
 
@@ -306,7 +308,7 @@ func (s *Store) ListPendingReplies(ctx context.Context, limit int) ([]Message, e
 	}
 	return s.queryMessagesBySQL(ctx, `
 SELECT id FROM messages
-WHERE channel = 'wechat'
+WHERE channel IN ('wechat', 'telegram')
   AND reply_status = 'pending'
   AND (status = 'completed' OR (status = 'failed' AND reply_text <> ''))
 ORDER BY updated_at ASC LIMIT ?`, limit)
@@ -856,6 +858,197 @@ SELECT context_token FROM wechat_contexts WHERE account_id = ? AND user_id = ?`,
 		return "", err
 	}
 	return s.secrets.Open("wx_ctx:"+accountID+":"+userID, sealed)
+}
+
+// LoadTelegramAccount 合并数据库持久化配置与环境变量/Secret 注入的 Telegram Bot 凭据。
+func (s *Store) LoadTelegramAccount(ctx context.Context, baseCfg *config.Config) (*TelegramAccount, error) {
+	acc := &TelegramAccount{
+		Status: "disabled",
+	}
+	var (
+		sealedToken, sealedProxy string
+		enabledInt               int
+		usersJSON, chatsJSON     string
+		updatedStr               string
+	)
+	err := s.db.QueryRowContext(ctx, `
+SELECT bot_id, bot_username, bot_token, proxy_url, enabled,
+       allowed_users_json, allowed_chats_json, status, last_error, updated_at
+FROM telegram_accounts WHERE id = 1`).Scan(
+		&acc.BotID, &acc.BotUsername, &sealedToken, &sealedProxy, &enabledInt,
+		&usersJSON, &chatsJSON, &acc.Status, &acc.LastError, &updatedStr,
+	)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("query telegram account: %w", err)
+	}
+	if err == nil {
+		acc.Enabled = enabledInt == 1
+		acc.UpdatedAt = parseTime(updatedStr)
+		if sealedToken != "" {
+			opened, openErr := s.secrets.Open("tg_bot_token", sealedToken)
+			if openErr != nil {
+				return nil, fmt.Errorf("decrypt telegram bot_token: %w", openErr)
+			}
+			acc.BotToken = opened
+		}
+		if sealedProxy != "" {
+			opened, openErr := s.secrets.Open("tg_proxy_url", sealedProxy)
+			if openErr != nil {
+				return nil, fmt.Errorf("decrypt telegram proxy_url: %w", openErr)
+			}
+			acc.ProxyURL = opened
+		}
+		_ = json.Unmarshal([]byte(usersJSON), &acc.AllowedUsers)
+		_ = json.Unmarshal([]byte(chatsJSON), &acc.AllowedChats)
+	}
+
+	if baseCfg != nil && baseCfg.TelegramTokenFromEnv {
+		acc.BotToken = baseCfg.TelegramToken
+		acc.TokenFromEnv = true
+		// 环境变量更换为另一个 Bot Token 时同步切换 bot_id，避免沿用旧 Bot 的游标与用户名。
+		if envBotID := parseTelegramTokenBotID(acc.BotToken); envBotID != "" && envBotID != acc.BotID {
+			acc.BotID = envBotID
+			acc.BotUsername = ""
+		}
+	}
+	if baseCfg != nil && baseCfg.TelegramProxyFromEnv {
+		acc.ProxyURL = baseCfg.TelegramProxy
+		acc.ProxyFromEnv = true
+	}
+	if acc.BotID == "" && acc.BotToken != "" {
+		acc.BotID = parseTelegramTokenBotID(acc.BotToken)
+	}
+	return acc, nil
+}
+
+// SaveTelegramAccount 在单事务内保存 Telegram 渠道配置；由环境变量注入的凭据绝不写入 SQLite。
+func (s *Store) SaveTelegramAccount(ctx context.Context, acc TelegramAccount, updateToken, updateProxy bool) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var existingToken, existingProxy string
+	_ = tx.QueryRowContext(ctx, `SELECT bot_token, proxy_url FROM telegram_accounts WHERE id = 1`).Scan(&existingToken, &existingProxy)
+
+	storedToken := existingToken
+	if acc.TokenFromEnv {
+		storedToken = ""
+	} else if updateToken {
+		var sealErr error
+		storedToken, sealErr = s.secrets.Seal("tg_bot_token", strings.TrimSpace(acc.BotToken))
+		if sealErr != nil {
+			return fmt.Errorf("seal telegram bot_token: %w", sealErr)
+		}
+	}
+
+	storedProxy := existingProxy
+	if acc.ProxyFromEnv {
+		storedProxy = ""
+	} else if updateProxy {
+		var sealErr error
+		storedProxy, sealErr = s.secrets.Seal("tg_proxy_url", strings.TrimSpace(acc.ProxyURL))
+		if sealErr != nil {
+			return fmt.Errorf("seal telegram proxy_url: %w", sealErr)
+		}
+	}
+
+	usersJSON, err := json.Marshal(dedupeStrings(acc.AllowedUsers))
+	if err != nil {
+		return err
+	}
+	chatsJSON, err := json.Marshal(dedupeStrings(acc.AllowedChats))
+	if err != nil {
+		return err
+	}
+
+	status := strings.TrimSpace(acc.Status)
+	if status == "" {
+		if acc.Enabled {
+			status = "active"
+		} else {
+			status = "disabled"
+		}
+	}
+
+	now := formatTime(time.Now())
+	_, err = tx.ExecContext(ctx, `
+INSERT INTO telegram_accounts(
+    id, bot_id, bot_username, bot_token, proxy_url, enabled,
+    allowed_users_json, allowed_chats_json, status, last_error, updated_at
+) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+    bot_id = excluded.bot_id,
+    bot_username = excluded.bot_username,
+    bot_token = excluded.bot_token,
+    proxy_url = excluded.proxy_url,
+    enabled = excluded.enabled,
+    allowed_users_json = excluded.allowed_users_json,
+    allowed_chats_json = excluded.allowed_chats_json,
+    status = excluded.status,
+    last_error = excluded.last_error,
+    updated_at = excluded.updated_at`,
+		strings.TrimSpace(acc.BotID),
+		strings.TrimPrefix(strings.TrimSpace(acc.BotUsername), "@"),
+		storedToken,
+		storedProxy,
+		boolToInt(acc.Enabled),
+		string(usersJSON),
+		string(chatsJSON),
+		status,
+		security.RedactString(acc.LastError),
+		now,
+	)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// UpdateTelegramRuntimeState 更新 Telegram 渠道运行状态、脱敏错误信息及探测到的 Bot 身份信息。
+func (s *Store) UpdateTelegramRuntimeState(ctx context.Context, status, lastErr, botID, botUsername string) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	now := formatTime(time.Now())
+	cleanBotID := strings.TrimSpace(botID)
+	cleanUser := strings.TrimPrefix(strings.TrimSpace(botUsername), "@")
+	safeErr := security.RedactString(lastErr)
+	if status == "" {
+		status = "disabled"
+	}
+
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO telegram_accounts(
+    id, bot_id, bot_username, bot_token, proxy_url, enabled,
+    allowed_users_json, allowed_chats_json, status, last_error, updated_at
+) VALUES (1, ?, ?, '', '', 0, '[]', '[]', ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+    bot_id = CASE WHEN excluded.bot_id <> '' THEN excluded.bot_id ELSE telegram_accounts.bot_id END,
+    bot_username = CASE WHEN excluded.bot_username <> '' THEN excluded.bot_username ELSE telegram_accounts.bot_username END,
+    status = excluded.status,
+    last_error = excluded.last_error,
+    updated_at = excluded.updated_at`,
+		cleanBotID, cleanUser, status, safeErr, now)
+	return err
+}
+
+func parseTelegramTokenBotID(token string) string {
+	token = strings.TrimSpace(token)
+	idx := strings.IndexByte(token, ':')
+	if idx <= 0 {
+		return ""
+	}
+	prefix := token[:idx]
+	id, err := strconv.ParseInt(prefix, 10, 64)
+	if err != nil || id <= 0 {
+		return ""
+	}
+	return strconv.FormatInt(id, 10)
 }
 
 func boolToInt(v bool) int {

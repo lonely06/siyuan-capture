@@ -46,6 +46,12 @@
       <a href="/channels">渠道管理</a> 重新扫码绑定微信 ClawBot。
     </div>
     {{end}}
+    {{if .TelegramAlert}}
+    <div class="alert alert-err" role="alert">
+      <strong>Telegram 渠道告警：</strong>{{.TelegramAlert}}
+      <a href="/channels#telegram">前往处理</a>
+    </div>
+    {{end}}
     {{if .FlashOK}}
     <div class="alert alert-ok" role="status">{{.FlashOK}}</div>
     {{end}}

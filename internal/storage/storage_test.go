@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lonely06/siyuan-capture/internal/config"
 	"github.com/lonely06/siyuan-capture/internal/security"
 )
 
@@ -345,5 +346,96 @@ func TestFixedWidthTimestampStatsSessionPruneAndStatusGuards(t *testing.T) {
 	}
 	if s, err := store.GetSession(ctx, validSess.ID, 12*time.Hour); err != nil || s == nil {
 		t.Fatalf("valid session was unexpectedly pruned: %v", err)
+	}
+}
+
+func TestTelegramAccountStorageEnvOverrideAndPendingReplies(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	box, err := security.NewSecretBox("test-master-key-tg-0123456789abcdef")
+	if err != nil {
+		t.Fatalf("NewSecretBox: %v", err)
+	}
+	store, err := Open(ctx, filepath.Join(tmp, "capture.db"), box)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close(ctx)
+
+	// 1. UI 保存的 Token 与代理应加密落库，并在 LoadTelegramAccount 时无损解封
+	err = store.SaveTelegramAccount(ctx, TelegramAccount{
+		BotID:        "123456789",
+		BotUsername:  "my_capture_bot",
+		BotToken:     "123456789:AAH_db_secret_token_value",
+		ProxyURL:     "socks5://u1:p1@127.0.0.1:1080",
+		Enabled:      true,
+		AllowedUsers: []string{"10001", "10001"},
+		AllowedChats: []string{"-100999"},
+		Status:       "active",
+	}, true, true)
+	if err != nil {
+		t.Fatalf("SaveTelegramAccount: %v", err)
+	}
+
+	loaded, err := store.LoadTelegramAccount(ctx, nil)
+	if err != nil {
+		t.Fatalf("LoadTelegramAccount: %v", err)
+	}
+	if loaded.BotToken != "123456789:AAH_db_secret_token_value" || loaded.ProxyURL != "socks5://u1:p1@127.0.0.1:1080" ||
+		len(loaded.AllowedUsers) != 1 || loaded.AllowedUsers[0] != "10001" || len(loaded.AllowedChats) != 1 || loaded.AllowedChats[0] != "-100999" {
+		t.Fatalf("unexpected loaded TelegramAccount: %+v", loaded)
+	}
+
+	// 2. 环境变量优先注入时，SaveTelegramAccount 绝不将敏感凭据写入 SQLite
+	envCfg := &config.Config{
+		TelegramToken:        "987654321:AAH_env_only_secret_token",
+		TelegramTokenFromEnv: true,
+		TelegramProxy:        "http://envu:envp@127.0.0.1:7890",
+		TelegramProxyFromEnv: true,
+	}
+	envLoaded, err := store.LoadTelegramAccount(ctx, envCfg)
+	if err != nil {
+		t.Fatalf("LoadTelegramAccount env: %v", err)
+	}
+	if !envLoaded.TokenFromEnv || envLoaded.BotID != "987654321" || envLoaded.BotUsername != "" || !envLoaded.ProxyFromEnv {
+		t.Fatalf("env override should switch bot_id and clear stale username: %+v", envLoaded)
+	}
+	if err := store.SaveTelegramAccount(ctx, *envLoaded, true, true); err != nil {
+		t.Fatalf("SaveTelegramAccount env: %v", err)
+	}
+	var rawTok, rawProxy string
+	if err := store.db.QueryRowContext(ctx, `SELECT bot_token, proxy_url FROM telegram_accounts WHERE id = 1`).Scan(&rawTok, &rawProxy); err != nil {
+		t.Fatalf("query raw telegram_accounts: %v", err)
+	}
+	if rawTok != "" || rawProxy != "" {
+		t.Fatalf("env-injected Telegram secrets must NOT be persisted in SQLite, got token=%q proxy=%q", rawTok, rawProxy)
+	}
+
+	// 3. ListPendingReplies 同时返回 wechat 与 telegram 待回执记录
+	_, err = store.IngestBatchAndAdvanceCursor(ctx, "telegram", "987654321", []IngestItem{
+		{
+			Authorized: true,
+			Message: Message{
+				ID:            "tg_m1",
+				Channel:       "telegram",
+				AccountID:     "987654321",
+				ExternalMsgID: "10001:42",
+				SenderID:      "10001",
+				MsgType:       "text",
+				RouteAlias:    "daily_inbox",
+				ContentText:   "hello tg",
+				PayloadSHA256: security.SHA256Hex("hello tg"),
+				Status:        StatusCompleted,
+				ReplyStatus:   ReplyPending,
+				ReplyText:     "✅ 已归档至思源：收集箱/随手记录",
+			},
+		},
+	}, "101", nil)
+	if err != nil {
+		t.Fatalf("ingest telegram message: %v", err)
+	}
+	replies, err := store.ListPendingReplies(ctx, 10)
+	if err != nil || len(replies) != 1 || replies[0].Channel != "telegram" || replies[0].ID != "tg_m1" {
+		t.Fatalf("expected 1 telegram pending reply, got %+v err=%v", replies, err)
 	}
 }

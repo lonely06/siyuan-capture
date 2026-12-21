@@ -21,11 +21,15 @@ type Config struct {
 	Timezone          string
 	AdminPassword     string
 	AdminPasswordHash string
-	SiYuanURL         string
-	SiYuanToken       string
-	SiYuanTokenFromEnv bool
-	SiYuanCACertFile  string
-	MasterKey         string
+	SiYuanURL            string
+	SiYuanToken          string
+	SiYuanTokenFromEnv   bool
+	SiYuanCACertFile     string
+	TelegramToken        string
+	TelegramTokenFromEnv bool
+	TelegramProxy        string
+	TelegramProxyFromEnv bool
+	MasterKey            string
 	SecureCookie      bool
 	LogLevel          string
 
@@ -147,6 +151,16 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 	cfg.SiYuanTokenFromEnv = cfg.SiYuanToken != ""
+
+	if cfg.TelegramToken, err = envOrFile("SIYUAN_CAPTURE_TELEGRAM_TOKEN"); err != nil {
+		return nil, err
+	}
+	cfg.TelegramTokenFromEnv = cfg.TelegramToken != ""
+
+	if cfg.TelegramProxy, err = envOrFile("SIYUAN_CAPTURE_TELEGRAM_PROXY"); err != nil {
+		return nil, err
+	}
+	cfg.TelegramProxyFromEnv = cfg.TelegramProxy != ""
 
 	if cfg.MasterKey, err = envOrFile("SIYUAN_CAPTURE_MASTER_KEY"); err != nil {
 		return nil, err

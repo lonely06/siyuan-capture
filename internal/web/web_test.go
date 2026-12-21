@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/lonely06/siyuan-capture/internal/channels/telegram"
 	"github.com/lonely06/siyuan-capture/internal/channels/wechat"
 	"github.com/lonely06/siyuan-capture/internal/config"
 	"github.com/lonely06/siyuan-capture/internal/core"
@@ -424,5 +425,129 @@ func TestRejectedDestinationSaveDoesNotContactCandidate(t *testing.T) {
 	got, err := store.LoadRuntimeSettings(ctx, cfg)
 	if rec.Code != http.StatusSeeOther || err != nil || got.SiYuanURL != rt.SiYuanURL || clientCalls != 0 {
 		t.Fatalf("拒绝切换时不得联系候选地址：code=%d clientCalls=%d err=%v", rec.Code, clientCalls, err)
+	}
+}
+
+func TestTelegramChannelsUIProtectionAndHealthReady(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfg := &config.Config{DataDir: tmp, Timezone: "Asia/Shanghai"}
+	if err := cfg.EnsureDirs(); err != nil {
+		t.Fatal(err)
+	}
+	store, err := storage.Open(ctx, cfg.DBPath(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close(ctx)
+	bootstrapPass, err := store.EnsureAdminUser(ctx, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const secretTGToken = "123456789:AAH_web_test_secret_token_8888"
+	const secretProxyURL = "socks5://proxyuser:proxypass999@127.0.0.1:1080"
+
+	tgMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/bot" + secretTGToken + "/getMe":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{"id": 123456789, "is_bot": true, "username": "mock_tg_bot"}})
+		case "/bot" + secretTGToken + "/getWebhookInfo":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{"url": ""}})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": []any{}})
+		}
+	}))
+	defer tgMock.Close()
+
+	tgMonitor := telegram.NewMonitor(func(proxyURL string) (*telegram.Client, error) {
+		return telegram.NewTestClient(tgMock.URL, tgMock.Client()), nil
+	}, store, nil, cfg, telegram.MonitorHooks{}, nil)
+
+	stager := media.NewTestStager(cfg.StagingDir(), 50<<20, nil, nil)
+	worker := core.NewWorker(store, stager, cfg, nil, nil, nil)
+	srv, err := NewServer(Deps{Config: cfg, Store: store, Stager: stager, Worker: worker, TgMonitor: tgMonitor})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+
+	// Login to obtain session cookie & CSRF token
+	loginReq := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(url.Values{"username": {"admin"}, "password": {bootstrapPass}}.Encode()))
+	loginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	loginReq.RemoteAddr = "127.0.0.1:22222"
+	loginRec := httptest.NewRecorder()
+	h.ServeHTTP(loginRec, loginReq)
+	sessCookie := loginRec.Result().Cookies()[0]
+
+	dashReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	dashReq.AddCookie(sessCookie)
+	dashRec := httptest.NewRecorder()
+	h.ServeHTTP(dashRec, dashReq)
+	csrfToken := regexp.MustCompile(`name="csrf_token"\s+value="([a-f0-9]+)"`).FindStringSubmatch(dashRec.Body.String())[1]
+
+	// 1. 拒绝非数字 @username 白名单输入
+	badForm := url.Values{
+		"csrf_token":     {csrfToken},
+		"telegram_token": {secretTGToken},
+		"allowed_users":  {"@not_a_numeric_id"},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/channels/telegram/save", strings.NewReader(badForm.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(sessCookie)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "err=") {
+		t.Fatalf("expected flash error for non-numeric Telegram user ID, got code=%d loc=%s", rec.Code, rec.Header().Get("Location"))
+	}
+
+	// 2. 合法保存 Token + 带密码代理 + 数字白名单（暂不启动轮询）
+	okForm := url.Values{
+		"csrf_token":     {csrfToken},
+		"telegram_token": {secretTGToken},
+		"telegram_proxy": {secretProxyURL},
+		"allowed_users":  {"10001"},
+		"allowed_chats":  {"-100123456"},
+	}
+	req = httptest.NewRequest(http.MethodPost, "/channels/telegram/save", strings.NewReader(okForm.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(sessCookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "ok=") {
+		t.Fatalf("expected ok flash on valid telegram save, got code=%d loc=%s", rec.Code, rec.Header().Get("Location"))
+	}
+
+	// 3. 测试连接 getMe
+	testReq := httptest.NewRequest(http.MethodPost, "/channels/telegram/test", strings.NewReader(url.Values{"csrf_token": {csrfToken}}.Encode()))
+	testReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	testReq.AddCookie(sessCookie)
+	testRec := httptest.NewRecorder()
+	h.ServeHTTP(testRec, testReq)
+	if testRec.Code != http.StatusSeeOther || !strings.Contains(testRec.Header().Get("Location"), "mock_tg_bot") {
+		t.Fatalf("expected mock_tg_bot in test flash, got code=%d loc=%s", testRec.Code, testRec.Header().Get("Location"))
+	}
+
+	// 4. GET /channels 绝不能回显明文 Bot Token 或代理密码，且应展示掩码
+	chReq := httptest.NewRequest(http.MethodGet, "/channels", nil)
+	chReq.AddCookie(sessCookie)
+	chRec := httptest.NewRecorder()
+	h.ServeHTTP(chRec, chReq)
+	html := chRec.Body.String()
+	for _, leaked := range []string{secretTGToken, "AAH_web_test_secret_token", "proxypass999", "proxyuser:"} {
+		if strings.Contains(html, leaked) {
+			t.Fatalf("SECURITY VIOLATION: secret %q leaked in /channels HTML", leaked)
+		}
+	}
+	if !strings.Contains(html, "****8888") || !strings.Contains(html, "socks5://****@127.0.0.1:1080") {
+		t.Fatalf("expected masked Telegram token and proxy in /channels HTML")
+	}
+
+	// 5. /health/ready 包含 telegram_capture_ready 与 components.telegram
+	hrRec := httptest.NewRecorder()
+	h.ServeHTTP(hrRec, httptest.NewRequest(http.MethodGet, "/health/ready", nil))
+	if !strings.Contains(hrRec.Body.String(), `"telegram_capture_ready":false`) || !strings.Contains(hrRec.Body.String(), `"telegram":{`) {
+		t.Fatalf("unexpected /health/ready telegram fields: %s", hrRec.Body.String())
 	}
 }

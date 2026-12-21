@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lonely06/siyuan-capture/internal/channels/telegram"
 	"github.com/lonely06/siyuan-capture/internal/channels/wechat"
 	"github.com/lonely06/siyuan-capture/internal/config"
 	"github.com/lonely06/siyuan-capture/internal/core"
@@ -39,6 +40,7 @@ type Server struct {
 	worker    *core.Worker
 	wxBinder  *wechat.BindingManager
 	wxMonitor *wechat.Monitor
+	tgMonitor *telegram.Monitor
 	newSiYuan core.SiYuanClientFactory
 	limiter   *security.LoginRateLimiter
 	logger    *slog.Logger
@@ -57,6 +59,7 @@ type Deps struct {
 	Worker    *core.Worker
 	WxBinder  *wechat.BindingManager
 	WxMonitor *wechat.Monitor
+	TgMonitor *telegram.Monitor
 	NewSiYuan core.SiYuanClientFactory
 	Logger    *slog.Logger
 }
@@ -150,6 +153,7 @@ func NewServer(d Deps) (*Server, error) {
 		worker:    d.Worker,
 		wxBinder:  d.WxBinder,
 		wxMonitor: d.WxMonitor,
+		tgMonitor: d.TgMonitor,
 		newSiYuan: d.NewSiYuan,
 		limiter:   security.NewLoginRateLimiter(5*time.Minute, 5, 20),
 		logger:    d.Logger,
@@ -201,6 +205,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /channels/wechat/bind/cancel", s.requireAuth(s.handleWeChatBindCancel))
 	s.mux.HandleFunc("POST /channels/wechat/unbind", s.requireAuth(s.handleWeChatUnbind))
 	s.mux.HandleFunc("POST /channels/wechat/whitelist", s.requireAuth(s.handleWeChatWhitelist))
+
+	s.mux.HandleFunc("POST /channels/telegram/save", s.requireAuth(s.handleTelegramSave))
+	s.mux.HandleFunc("POST /channels/telegram/test", s.requireAuth(s.handleTelegramTest))
+	s.mux.HandleFunc("POST /channels/telegram/toggle", s.requireAuth(s.handleTelegramToggle))
 
 	s.mux.HandleFunc("GET /siyuan", s.requireAuth(s.handleSiYuanPage))
 	s.mux.HandleFunc("POST /siyuan/save", s.requireAuth(s.handleSiYuanSave))
@@ -377,21 +385,29 @@ func (s *Server) handleHealthReady(w http.ResponseWriter, r *http.Request) {
 	if s.wxMonitor != nil {
 		wxState = s.wxMonitor.State()
 	}
+	tgState := telegram.MonitorState{Status: "unconfigured"}
+	if s.tgMonitor != nil {
+		tgState = s.tgMonitor.State()
+	}
 	pending, _ := s.store.CountPendingQueue(r.Context())
 
-	// HTTP 就绪表示手动快记可投递；微信是单独的入口，不能把“正在轮询”当作上游已经应答。
+	// HTTP 就绪表示手动快记可投递；微信与 Telegram 为独立采集入口，依据近期实际轮询应答判断。
 	ready := dbOK && syOK
-	wxReady := wxState.IntakeReady(time.Now())
+	now := time.Now()
+	wxReady := wxState.IntakeReady(now)
+	tgReady := tgState.IntakeReady(now)
 	if !ready {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"ready":                ready,
-		"wechat_capture_ready": ready && wxReady,
+		"ready":                  ready,
+		"wechat_capture_ready":   ready && wxReady,
+		"telegram_capture_ready": ready && tgReady,
 		"components": map[string]any{
-			"sqlite": map[string]any{"ok": dbOK},
-			"siyuan": map[string]any{"ok": syOK, "version": syVer, "detail": syDetail},
-			"wechat": map[string]any{"ok": wxReady, "status": wxState.Status, "running": wxState.Running},
+			"sqlite":   map[string]any{"ok": dbOK},
+			"siyuan":   map[string]any{"ok": syOK, "version": syVer, "detail": syDetail},
+			"wechat":   map[string]any{"ok": wxReady, "status": wxState.Status, "running": wxState.Running},
+			"telegram": map[string]any{"ok": tgReady, "status": tgState.Status, "running": tgState.Running},
 		},
 		"queue_pending": pending,
 	})
