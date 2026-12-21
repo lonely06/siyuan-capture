@@ -370,4 +370,28 @@ func TestTelegramSSRFProxyAndRedaction(t *testing.T) {
 	} else if strings.Contains(err.Error(), "wrong_pass_secret") {
 		t.Fatalf("socks5 password leaked in error: %v", err)
 	}
+
+	// Fake-IP (198.18.0.0/15) 判定与直连边界：通用 IsBlockedIP 与默认 SafeDialContext 仍严格拦截，
+	// 仅在 allowFakeIP=true 时放行 198.18.0.0/15，同时继续拦截私网/环回/元数据段。
+	if !IsBlockedIP(net.ParseIP("198.18.0.194")) {
+		t.Fatalf("generic IsBlockedIP must still block 198.18.0.194")
+	}
+	if !IsFakeIP(net.ParseIP("198.18.0.194")) || !IsFakeIP(net.ParseIP("198.19.255.254")) {
+		t.Fatalf("expected 198.18.0.0/15 to match IsFakeIP")
+	}
+	for _, nonFake := range []string{"127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "::1", "fc00::1"} {
+		if IsFakeIP(net.ParseIP(nonFake)) {
+			t.Fatalf("private/reserved IP %s must NOT match IsFakeIP", nonFake)
+		}
+	}
+	strictDial := SafeDialContext(nil)
+	if _, err := strictDial(context.Background(), "tcp", "198.18.0.194:443"); err == nil || !strings.Contains(err.Error(), "SSRF blocked") {
+		t.Fatalf("default SafeDialContext must block 198.18.0.194, got %v", err)
+	}
+	fakeIPDial := SafeDialContextWithOptions(&net.Dialer{Timeout: 50 * time.Millisecond}, true)
+	for _, denied := range []string{"127.0.0.1:443", "192.168.1.1:443", "169.254.169.254:80", "[::1]:443"} {
+		if _, err := fakeIPDial(context.Background(), "tcp", denied); err == nil || !strings.Contains(err.Error(), "SSRF blocked") {
+			t.Fatalf("allowFakeIP dialer must still SSRF-block %s, got %v", denied, err)
+		}
+	}
 }

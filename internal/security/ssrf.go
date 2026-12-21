@@ -21,7 +21,11 @@ var (
 	TelegramAllowedExactHosts = []string{"api.telegram.org"}
 )
 
-var blockedPrefixes []netip.Prefix
+var (
+	blockedPrefixes []netip.Prefix
+	// fakeIPPrefix 为 RFC 2544 基准测试网段，国内透明代理（Clash/Mihomo/Surge/sing-box TUN）常用于 Fake-IP 分配。
+	fakeIPPrefix = netip.MustParsePrefix("198.18.0.0/15")
+)
 
 func init() {
 	cidrs := []string{
@@ -168,14 +172,38 @@ func ValidateRedirectHost(redirectHost string) (string, error) {
 	return "https://" + strings.ToLower(u.Hostname()), nil
 }
 
+// IsFakeIP 判断地址是否属于透明代理常用的 198.18.0.0/15（RFC 2544）Fake-IP 网段。
+func IsFakeIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	return fakeIPPrefix.Contains(addr.Unmap())
+}
+
 // SafeDialContext resolves hostnames via DNS, rejects any private/loopback/link-local IP,
 // and connects directly to the validated IP to prevent SSRF and DNS rebinding.
 func SafeDialContext(dialer *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return SafeDialContextWithOptions(dialer, false)
+}
+
+// SafeDialContextWithOptions 在保持所有私网/环回/链路本地/CGNAT 严格拦截的前提下，
+// 允许调用方对锁定官方 HTTPS 域名与严格 TLS 证书校验的渠道按需放行 198.18.0.0/15 透明代理 Fake-IP。
+func SafeDialContextWithOptions(dialer *net.Dialer, allowFakeIP bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	if dialer == nil {
 		dialer = &net.Dialer{
 			Timeout:   15 * time.Second,
 			KeepAlive: 30 * time.Second,
 		}
+	}
+	isDenied := func(ip net.IP) bool {
+		if allowFakeIP && IsFakeIP(ip) {
+			return false
+		}
+		return IsBlockedIP(ip)
 	}
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(addr)
@@ -183,7 +211,7 @@ func SafeDialContext(dialer *net.Dialer) func(ctx context.Context, network, addr
 			return nil, fmt.Errorf("invalid address %q: %w", addr, err)
 		}
 		if ip := net.ParseIP(host); ip != nil {
-			if IsBlockedIP(ip) {
+			if isDenied(ip) {
 				return nil, fmt.Errorf("SSRF blocked connection to private/reserved IP %s", ip.String())
 			}
 			return dialer.DialContext(ctx, network, addr)
@@ -199,7 +227,7 @@ func SafeDialContext(dialer *net.Dialer) func(ctx context.Context, network, addr
 
 		// Reject if ANY resolved IP falls into a blocked range (prevents split-horizon / rebinding).
 		for _, ipAddr := range ips {
-			if IsBlockedIP(ipAddr.IP) {
+			if isDenied(ipAddr.IP) {
 				return nil, fmt.Errorf("SSRF blocked host %q resolving to private/reserved IP %s", host, ipAddr.IP.String())
 			}
 		}

@@ -24,9 +24,10 @@ type Client struct {
 }
 
 // NewClient 构造生产 Telegram 客户端：强制 https://api.telegram.org 白名单、TLS 1.2+ 与禁重定向，
-// 独立支持直连或 http/https/socks5/socks5h 代理，不影响同进程微信与思源连接池。
+// 独立支持直连（兼容透明代理 TUN/OpenClash 的 198.18.0.0/15 Fake-IP，同时仍封禁全部私网/环回/元数据段）
+// 或 http/https/socks5/socks5h 代理，不影响同进程微信与思源连接池。
 func NewClient(proxyURL string) (*Client, error) {
-	hc, err := security.NewSafeProxiedExternalHTTPClient(proxyURL, 0)
+	hc, err := security.NewSafeProxiedExternalHTTPClientWithOptions(proxyURL, 0, true)
 	if err != nil {
 		return nil, err
 	}

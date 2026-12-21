@@ -19,7 +19,7 @@
    - 写入思源前转义用户正文中的 Kramdown `{:` 属性伪造、危险 HTML 标签、内联事件与 `javascript:`/`vbscript:`/`data:text/html`/`siyuan://` 伪协议。
 5. **SSRF、恶意媒体与语音解压炸弹防护**：
    - 绝不主动抓取用户消息中的外部 URL。
-   - 微信 API 与 CDN 媒体下载严格锁定 `*.weixin.qq.com` HTTPS 域名白名单，Telegram API 与文件下载严格锁定 `https://api.telegram.org`（独立代理模式下仅拨号管理员显式配置的代理端点，目标仍严格锁定 `api.telegram.org`），全仓强制 TLS 1.2+（严禁 `InsecureSkipVerify`），禁用 HTTP 重定向，直连自定义 Dialer 阻断所有私网/环回/链路本地/CGNAT IP 解析。
+   - 微信 API 与 CDN 媒体下载严格锁定 `*.weixin.qq.com` HTTPS 域名白名单，Telegram API 与文件下载严格锁定 `https://api.telegram.org`（独立代理模式下仅拨号管理员显式配置的代理端点，目标仍严格锁定 `api.telegram.org`；Telegram 直连模式仅额外兼容透明代理 TUN/OpenClash 常用的 `198.18.0.0/15` Fake-IP，仍依托 `api.telegram.org` 公共 CA 证书链校验），全仓强制 TLS 1.2+（严禁 `InsecureSkipVerify`），禁用 HTTP 重定向，自定义 Dialer 阻断所有私网/环回/链路本地/CGNAT IP 解析。
    - 暂存文件一律以随机 UUID 写入 `/data/staging/`（`0700`），流式校验单文件与总磁盘配额。
    - 微信 `.silk` 语音转码运行于纯 Go `wazero` WebAssembly 沙箱内，强制限制 **32 MiB 线性内存、3 秒执行超时、15 MiB 最大输出 PCM**，异常时安全降级保留原始 `.silk` 附件。
 6. **全局日志脱敏**：结构化 JSON 日志器自动掩码 `Authorization`、`bot_token`、`local_token_list`、`context_token`、`aes_key`、`verify_code`、`qrcode`、Telegram `/bot<token>` 路径、代理 URL 用户凭据（`scheme://user:pass@`）及敏感 URL 参数。

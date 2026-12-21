@@ -84,11 +84,16 @@ func MaskProxyURL(rawProxy string) string {
 	return fmt.Sprintf("%s://%s", u.Scheme, u.Host)
 }
 
-// NewSafeProxiedExternalHTTPClient 为独立渠道构造隔离连接池：
-// - 直连模式：显式禁用环境代理（Proxy: nil），走 SafeDialContext 阻断私网/环回 IP；
+// NewSafeProxiedExternalHTTPClient 为独立渠道构造隔离连接池（默认不放行 198.18.0.0/15 Fake-IP）。
+func NewSafeProxiedExternalHTTPClient(rawProxy string, timeout time.Duration) (*http.Client, error) {
+	return NewSafeProxiedExternalHTTPClientWithOptions(rawProxy, timeout, false)
+}
+
+// NewSafeProxiedExternalHTTPClientWithOptions 为独立渠道构造隔离连接池：
+// - 直连模式：显式禁用环境代理（Proxy: nil），走 SafeDialContextWithOptions 阻断私网/环回 IP（可按需放行透明代理 Fake-IP 198.18.0.0/15）；
 // - 代理模式：仅拨号管理员显式配置的代理端点（允许本机/内网代理），目标域名仍由调用方白名单与 TLS 1.2+ 严格约束；
 // - 所有模式均强制 TLS 1.2+ 且禁用 HTTP 重定向。
-func NewSafeProxiedExternalHTTPClient(rawProxy string, timeout time.Duration) (*http.Client, error) {
+func NewSafeProxiedExternalHTTPClientWithOptions(rawProxy string, timeout time.Duration, allowFakeIP bool) (*http.Client, error) {
 	proxyURL, err := ValidateProxyURL(rawProxy)
 	if err != nil {
 		return nil, err
@@ -107,7 +112,7 @@ func NewSafeProxiedExternalHTTPClient(rawProxy string, timeout time.Duration) (*
 	}
 
 	if proxyURL == nil {
-		transport.DialContext = SafeDialContext(nil)
+		transport.DialContext = SafeDialContextWithOptions(nil, allowFakeIP)
 	} else {
 		switch proxyURL.Scheme {
 		case "http", "https":
