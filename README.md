@@ -36,12 +36,12 @@
 
 #### A. 使用发布镜像（推荐，不需要构建）
 
-以已发布的 [v0.2.0](https://github.com/lonely06/siyuan-capture/releases/tag/v0.2.0) 为例。镜像为 `ghcr.io/lonely06/siyuan-capture:0.2.0`，支持 `linux/amd64` 和 `linux/arm64`。只需在新目录下载这个版本的部署文件，不必克隆源码。
+以已发布的 [v0.2.1](https://github.com/lonely06/siyuan-capture/releases/tag/v0.2.1) 为例。镜像为 `ghcr.io/lonely06/siyuan-capture:0.2.1`，支持 `linux/amd64` 和 `linux/arm64`。只需在新目录下载这个版本的部署文件，不必克隆源码。
 
 ```bash
 mkdir siyuan-capture && cd siyuan-capture &&
-  curl -fLO https://raw.githubusercontent.com/lonely06/siyuan-capture/v0.2.0/compose.yaml &&
-  curl -fLO https://raw.githubusercontent.com/lonely06/siyuan-capture/v0.2.0/.env.example &&
+  curl -fLO https://raw.githubusercontent.com/lonely06/siyuan-capture/v0.2.1/compose.yaml &&
+  curl -fLO https://raw.githubusercontent.com/lonely06/siyuan-capture/v0.2.1/.env.example &&
   cp .env.example .env &&
   mkdir data
 ```
@@ -50,23 +50,25 @@ mkdir siyuan-capture && cd siyuan-capture &&
 
 ```bash
 docker compose config -q &&
-  docker pull ghcr.io/lonely06/siyuan-capture:0.2.0 &&
-  docker image tag ghcr.io/lonely06/siyuan-capture:0.2.0 siyuan-capture:0.2.0 &&
+  docker pull ghcr.io/lonely06/siyuan-capture:0.2.1 &&
+  docker image tag ghcr.io/lonely06/siyuan-capture:0.2.1 siyuan-capture:0.2.1 &&
   docker compose up -d --no-build --pull never
 ```
 
-发布镜像被标记为 Compose 在该版本中使用的本地名称 `siyuan-capture:0.2.0`，不用改 `compose.yaml` 里的镜像或构建配置。`--no-build --pull never` 只使用已准备好的本地镜像，缺少镜像会报错，不会构建或拉取。升级时按 [Releases](https://github.com/lonely06/siyuan-capture/releases) 选择明确版本，使用匹配的 Compose 与镜像标签，保留现有 `data/`、`.env` 和定制的网络设置；不使用 `latest`。
+发布镜像被标记为 Compose 在该版本中使用的本地名称 `siyuan-capture:0.2.1`，不用改 `compose.yaml` 里的镜像或构建配置。`--no-build --pull never` 只使用已准备好的本地镜像，缺少镜像会报错，不会构建或拉取。升级时按 [Releases](https://github.com/lonely06/siyuan-capture/releases) 选择明确版本，使用匹配的 Compose 与镜像标签，保留现有 `data/`、`.env` 和定制的网络设置。
+
+如需拉取最新正式版，运行 `docker pull ghcr.io/lonely06/siyuan-capture:latest`。只有最新正式版发布成功后才会更新 `latest`，预发布、补发旧版或重跑旧版均不会覆盖它。上面的 Compose 示例仍使用固定版本，方便回滚。
 
 #### B. 导入离线镜像（部署机无法访问 GHCR）
 
-在可联网的机器上取得上面同一版本的两个部署文件，并从 [v0.2.0 附件](https://github.com/lonely06/siyuan-capture/releases/expanded_assets/v0.2.0) 下载对应架构的离线镜像包及 `SHA256SUMS.txt`，再一起传到部署机。准备 `.env`、`data/` 和网络后，在同一目录运行（ARM64 把文件名里的 `amd64` 改为 `arm64`）：
+在可联网的机器上取得上面同一版本的两个部署文件，并从 [v0.2.1 附件](https://github.com/lonely06/siyuan-capture/releases/expanded_assets/v0.2.1) 下载对应架构的离线镜像包及 `SHA256SUMS.txt`，再一起传到部署机。准备 `.env`、`data/` 和网络后，在同一目录运行（ARM64 把文件名里的 `amd64` 改为 `arm64`）：
 
 ```bash
-asset=siyuan-capture_0.2.0_docker_linux_amd64.tar.gz
+asset=siyuan-capture_0.2.1_docker_linux_amd64.tar.gz
 grep -F "  $asset" SHA256SUMS.txt | sha256sum -c - &&
   docker compose config -q &&
   docker load -i "$asset" &&
-  docker image tag ghcr.io/lonely06/siyuan-capture:0.2.0 siyuan-capture:0.2.0 &&
+  docker image tag ghcr.io/lonely06/siyuan-capture:0.2.1 siyuan-capture:0.2.1 &&
   docker compose up -d --no-build --pull never
 ```
 

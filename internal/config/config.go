@@ -11,7 +11,7 @@ import (
 
 const (
 	AppName    = "siyuan-capture"
-	AppVersion = "0.2.0"
+	AppVersion = "0.2.1"
 )
 
 // Config holds static process configuration loaded from environment variables and *_FILE secrets.

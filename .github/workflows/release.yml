@@ -231,7 +231,7 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ needs.verify.outputs.image_repo }}
-          # 仅发布明确版本，避免旧版本或并发发版覆盖浮动标签。
+          # 构建阶段只推固定版本，正式 Release 成功后再更新 latest。
           flavor: latest=false
           tags: type=raw,value=${{ needs.verify.outputs.version }}
           labels: |
@@ -276,10 +276,15 @@ jobs:
     needs:
       - verify
       - docker-publish
+    # 版本比较、发布和更新 latest 必须串行，避免并发发版时旧版本后写。
+    concurrency:
+      group: publish-github-release
+      queue: max
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: write
+      packages: write
     env:
       GOTOOLCHAIN: local
     steps:
@@ -346,6 +351,27 @@ jobs:
           (cd "$OUT_DIR" && sha256sum siyuan-capture_* > SHA256SUMS.txt)
           ls -lh "$OUT_DIR"
 
+      - name: Select the latest stable version
+        id: stable
+        if: needs.verify.outputs.prerelease == 'false'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # 只比较已发布的正式版，不能让未发版的 Git 标签或草稿阻塞发布。
+          published="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -r '.[] | select(.draft == false and .prerelease == false)
+              | .tag_name | select(test("^v[0-9]+[.][0-9]+[.][0-9]+$"))')"
+          newest="$(printf '%s\n' "$TAG" "$published" | sort -V | tail -n 1)"
+          if [[ "$TAG" == "$newest" ]]; then
+            echo "latest=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "latest=false" >> "$GITHUB_OUTPUT"
+            echo "已有更高的正式版 ${newest}，跳过更新 latest。"
+          fi
+
       - name: Create or update GitHub Release
         shell: bash
         env:
@@ -353,6 +379,7 @@ jobs:
           TAG: ${{ needs.verify.outputs.tag }}
           VERSION: ${{ needs.verify.outputs.version }}
           PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+          LATEST: ${{ steps.stable.outputs.latest }}
           IMAGE_DIGEST: ${{ needs.docker-publish.outputs.digest }}
           IMAGE_BASE: ${{ needs.verify.outputs.image_repo }}
           SOURCE_SHA: ${{ needs.verify.outputs.commit_sha }}
@@ -428,7 +455,7 @@ jobs:
           docker pull ${IMAGE_BASE}:${VERSION}
           \`\`\`
 
-          - **镜像标签**：仅发布明确版本，不更新 \`latest\` 或主次版本浮动标签。
+          - **镜像标签**：上面的命令拉取本版镜像。\`latest\` 跟随最新正式版，预发布和旧版重跑不会更新它。
           - **离线导入（如飞牛 NAS fnOS）**：下载下方 \`siyuan-capture_${VERSION}_docker_linux_<arch>.tar.gz\` 后执行：
             \`\`\`bash
             gunzip -c siyuan-capture_${VERSION}_docker_linux_amd64.tar.gz | docker load
@@ -443,5 +470,35 @@ jobs:
           args=("$TAG" "$OUT_DIR"/* --title "$TAG" --notes-file "$NOTES_FILE" --verify-tag)
           if [[ "$PRERELEASE" == "true" ]]; then
             args+=(--prerelease)
+          else
+            args+=(--latest="$LATEST")
           fi
           gh release create "${args[@]}"
+
+      - name: Log in to GitHub Container Registry
+        if: steps.stable.outputs.latest == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Promote the released multi-arch image to latest
+        if: steps.stable.outputs.latest == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          IMAGE_BASE: ${{ needs.verify.outputs.image_repo }}
+          IMAGE_DIGEST: ${{ needs.docker-publish.outputs.digest }}
+        run: |
+          set -euo pipefail
+          # 重跑只更新附件，仍须确认该版本是 GitHub 当前的正式 Release。
+          current="$(gh release view --json tagName --jq .tagName)"
+          if [[ "$current" != "$TAG" ]]; then
+            echo "GitHub 最新正式版为 ${current}，跳过更新 latest。"
+            exit 0
+          fi
+          docker buildx imagetools create --tag "$IMAGE_BASE:latest" "$IMAGE_BASE@$IMAGE_DIGEST"
+          printf '已将 `%s:latest` 指向 `%s` 的多架构镜像 `%s`。\n' \
+            "$IMAGE_BASE" "$TAG" "$IMAGE_DIGEST" >> "$GITHUB_STEP_SUMMARY"

@@ -26,7 +26,7 @@ FROM gcr.io/distroless/static-debian12:nonroot
 
 LABEL org.opencontainers.image.title="siyuan-capture" \
       org.opencontainers.image.description="Lightweight self-hosted multi-channel capture service for SiYuan Note" \
-      org.opencontainers.image.version="0.2.0" \
+      org.opencontainers.image.version="0.2.1" \
       org.opencontainers.image.source="https://github.com/lonely06/siyuan-capture" \
       org.opencontainers.image.licenses="MIT"
 

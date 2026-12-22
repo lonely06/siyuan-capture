@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: siyuan-capture:0.2.0
+    image: siyuan-capture:0.2.1
     container_name: siyuan-capture
     restart: unless-stopped
     user: "1000:1000"
