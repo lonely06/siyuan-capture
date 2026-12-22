@@ -1,7 +1,7 @@
 {{define "wechat_qr_panel"}}
 <div id="wechat-qr-panel"
      {{if and .BindSnap.Active (not .BindSnap.NeedsPIN)}}hx-get="/channels/wechat/qr-panel" hx-trigger="every 2s" hx-swap="outerHTML"{{end}}>
-  <div style="margin-bottom:0.65rem;">
+  <div style="margin-bottom:0.55rem;">
     {{if eq .BindSnap.State "waiting_scan"}}
       <span class="badge badge-warn"><span class="dot"></span>等待扫码</span>
     {{else if eq .BindSnap.State "scanned"}}
@@ -15,13 +15,15 @@
     {{else if eq .BindSnap.State "failed"}}
       <span class="badge badge-err"><span class="dot"></span>绑定失败</span>
     {{else}}
-      <span class="badge badge-muted">未启动</span>
+      <span class="badge badge-muted"><span class="dot"></span>未启动</span>
     {{end}}
   </div>
 
-  <p style="margin:0.3rem 0 0.6rem;font-size:0.92rem;">{{.BindSnap.StatusText}}</p>
+  <p style="margin:0.25rem 0 0.5rem;font-size:0.86rem;color:var(--text-secondary);">{{.BindSnap.StatusText}}</p>
   {{if .BindSnap.ErrorMsg}}
-    <div class="alert alert-err" style="padding:0.55rem 0.75rem;font-size:0.85rem;">{{.BindSnap.ErrorMsg}}</div>
+    <div class="alert alert-err" style="padding:0.55rem 0.75rem;font-size:0.83rem;">
+      <div class="alert-body">{{.BindSnap.ErrorMsg}}</div>
+    </div>
   {{end}}
 
   {{if and .BindSnap.QRImageB64 (or (eq .BindSnap.State "waiting_scan") (eq .BindSnap.State "scanned") (eq .BindSnap.State "need_pin"))}}
@@ -31,27 +33,27 @@
   {{end}}
 
   {{if .BindSnap.NeedsPIN}}
-    <div class="alert alert-warn" style="margin-top:0.5rem;">
+    <div class="alert alert-warn" style="margin-top:0.5rem;display:block;">
       <strong>请输入手机微信显示的 PIN 数字验证码：</strong>
       <form method="post" action="/channels/wechat/bind/pin" style="margin-top:0.6rem;">
         <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
         <div class="actions">
-          <input type="text" name="verify_code" aria-label="手机微信 PIN 数字验证码" autocomplete="one-time-code" inputmode="numeric" pattern="[0-9A-Za-z]{1,16}" maxlength="16" placeholder="例如 654321" required style="max-width:190px;">
-          <button type="submit" class="btn">提交 PIN 码</button>
+          <input type="text" name="verify_code" aria-label="手机微信 PIN 数字验证码" autocomplete="one-time-code" inputmode="numeric" pattern="[0-9A-Za-z]{1,16}" maxlength="16" placeholder="例如 654321" required style="max-width:190px;background:var(--surface);">
+          <button type="submit" class="btn btn-sm">提交 PIN 码</button>
         </div>
       </form>
     </div>
   {{end}}
 
-  <div class="actions" style="margin-top:0.65rem;">
+  <div class="actions" style="margin-top:0.75rem;">
     <form method="post" action="/channels/wechat/bind/start" class="inline-form">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
-      <button type="submit" class="btn">{{if .BindSnap.Active}}重新生成二维码{{else}}生成微信绑定二维码{{end}}</button>
+      <button type="submit" class="btn btn-sm">{{if .BindSnap.Active}}重新生成二维码{{else}}生成微信绑定二维码{{end}}</button>
     </form>
     {{if .BindSnap.Active}}
     <form method="post" action="/channels/wechat/bind/cancel" class="inline-form">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
-      <button type="submit" class="btn btn-secondary">取消</button>
+      <button type="submit" class="btn btn-secondary btn-sm">取消</button>
     </form>
     {{end}}
   </div>

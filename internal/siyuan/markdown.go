@@ -2,6 +2,7 @@ package siyuan
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"fmt"
 	"math/big"
 	"regexp"
@@ -16,6 +17,8 @@ var (
 	dangerousHTMLRe  = regexp.MustCompile(`(?i)<\s*/?\s*(script|iframe|object|embed|style|form|meta|link|base|svg|math)\b`)
 	inlineEventRe    = regexp.MustCompile(`(?i)\bon[a-z]{2,20}\s*=`)
 	dangerousProtoRe = regexp.MustCompile(`(?i)\b(?:(?:javascript|vbscript|siyuan)\s*:|data\s*:\s*text/html)`)
+	atxHeadingRe     = regexp.MustCompile(`^(\s{0,3})(#{1,6}(?:\s|$))`)
+	setextOrHRRe     = regexp.MustCompile(`^(\s{0,3})([-=]{3,}\s*)$`)
 )
 
 // GenerateNodeID creates a SiYuan-compliant deterministic block/document ID (YYYYMMDDhhmmss-xxxxxxx).
@@ -40,6 +43,37 @@ func GenerateNodeID(t time.Time) string {
 // IsValidNodeID checks whether id conforms to SiYuan's YYYYMMDDhhmmss-xxxxxxx rule.
 func IsValidNodeID(id string) bool {
 	return nodeIDRegex.MatchString(id)
+}
+
+// DeterministicDateHeadingID 基于笔记本、月度文档与日期键派生确定性思源节点 ID，
+// 保证跨重试与重启复用同一个 ## YYYY-MM-DD 二级标题块而不产生重复标题。
+func DeterministicDateHeadingID(notebookID, docID, dateKey string) string {
+	var digits strings.Builder
+	for i := 0; i < len(dateKey); i++ {
+		if dateKey[i] >= '0' && dateKey[i] <= '9' {
+			digits.WriteByte(dateKey[i])
+		}
+	}
+	prefix := "20000101000000"
+	if d := digits.String(); len(d) >= 8 {
+		prefix = d[:8] + "000000"
+	}
+	sum := sha256.Sum256([]byte("siyuan-capture:date-heading:v1:" + notebookID + "\x00" + docID + "\x00" + dateKey))
+	suffix := make([]byte, 7)
+	for i := 0; i < 7; i++ {
+		suffix[i] = idAlphabet[int(sum[i])%len(idAlphabet)]
+	}
+	return prefix + "-" + string(suffix)
+}
+
+// BuildDateHeadingMarkdown 生成带确定性块 ID 与日期属性的二级标题 Markdown。
+func BuildDateHeadingMarkdown(headingID, dateKey string) string {
+	esc := func(v string) string {
+		return strings.NewReplacer(`"`, "", "\n", "", "\r", "", "{", "", "}", "").Replace(strings.TrimSpace(v))
+	}
+	cleanDate := esc(dateKey)
+	cleanID := esc(headingID)
+	return fmt.Sprintf("## %s\n{: id=\"%s\" custom-capture-date=\"%s\"}", cleanDate, cleanID, cleanDate)
 }
 
 // SanitizeUserMarkdown neutralizes Kramdown IAL forgery (`{: ...}`), dangerous HTML tags,
@@ -86,6 +120,12 @@ func SanitizeUserMarkdown(raw string) string {
 		s = dangerousProtoRe.ReplaceAllStringFunc(s, func(m string) string {
 			return strings.Replace(m, ":", "&#58;", 1)
 		})
+		// 5. 代码块外转义行首 ATX 标题与 Setext/分隔线，避免多行快记拆裂出野生标题破坏月度页面的 ## 日期大纲
+		if atxHeadingRe.MatchString(s) {
+			s = atxHeadingRe.ReplaceAllString(s, `${1}\${2}`)
+		} else if setextOrHRRe.MatchString(s) {
+			s = setextOrHRRe.ReplaceAllString(s, `${1}\${2}`)
+		}
 		lines[i] = s
 	}
 

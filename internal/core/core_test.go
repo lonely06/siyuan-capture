@@ -57,18 +57,25 @@ func TestRouteTextAndTargetSegments(t *testing.T) {
 	}
 
 	longStr := strings.Repeat("思", 850)
-	alias, _, title, _ = RouteText(longStr, false, 800)
-	if alias != RouteArticles || len([]rune(title)) == 0 {
-		t.Fatalf("long text route failed: %s title=%q", alias, title)
+	alias, _, _, body = RouteText(longStr, false, 800)
+	if alias != RouteDailyInbox || body != longStr {
+		t.Fatalf("long text without /doc should route to monthly stream, got %s", alias)
 	}
 
 	rt := config.DefaultRuntimeSettings(nil)
 	rt.Timezone = "Asia/Shanghai"
-	ts := time.Date(2026, 12, 10, 17, 0, 0, 0, time.UTC) // 2026-12-11 01:00 CST!
+	ts := time.Date(2026, 12, 31, 17, 0, 0, 0, time.UTC) // 2027-01-01 01:00 CST!
 	segs := BuildTargetSegments(rt, RouteDailyInbox, ts)
-	want := "收集箱/随手记录/2026/12/2026-12-11"
-	if strings.Join(segs, "/") != want {
-		t.Fatalf("timezone daily path mismatch: got %s want %s", strings.Join(segs, "/"), want)
+	if strings.Join(segs, "/") != "2027-01" {
+		t.Fatalf("default monthly path mismatch: got %s want 2027-01", strings.Join(segs, "/"))
+	}
+	if strings.Join(BuildTargetSegments(rt, RouteTodos, ts), "/") != "2027-01" {
+		t.Fatalf("todos should share monthly document path")
+	}
+	rt.InboxRoot = "收集箱"
+	segsWithRoot := BuildTargetSegments(rt, RouteBookmarks, ts)
+	if strings.Join(segsWithRoot, "/") != "收集箱/2027-01" {
+		t.Fatalf("monthly path with optional InboxRoot mismatch: got %s want 收集箱/2027-01", strings.Join(segsWithRoot, "/"))
 	}
 }
 
@@ -125,7 +132,21 @@ func TestWorkerTimeoutReconciliationAndDecoupledReply(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"id": req.ID}})
 		case "/api/asset/upload":
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"succFiles": []map[string]any{{"index": 0, "name": "v.wav", "path": "assets/v-1.wav"}}}})
-		case "/api/block/appendBlock":
+		case "/api/block/prependBlock":
+			var req struct{ Data string }
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			attrs := map[string]string{}
+			if m := ialRe.FindStringSubmatch(req.Data); len(m) == 2 {
+				for _, kv := range kvRe.FindAllStringSubmatch(m[1], -1) {
+					attrs[kv[1]] = kv[2]
+				}
+			}
+			id := attrs["id"]
+			mu.Lock()
+			blocks[id] = attrs
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": []map[string]any{{"doOperations": []map[string]any{{"id": id}}}}})
+		case "/api/block/insertBlock", "/api/block/appendBlock":
 			var req struct{ Data string }
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			attrs := map[string]string{}

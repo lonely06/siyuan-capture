@@ -1,129 +1,144 @@
 {{template "layout" .}}
 {{define "content"}}
-<div class="card">
-  <h2>思源笔记连接配置（SiYuan ≥ v3.9.0 公开 API）</h2>
-  <p class="muted" style="margin-top:0;font-size:0.88rem;">
-    仅通过 Docker 内网或可信局域网调用思源公开 API。思源 API Token 为单向保存，界面绝不回显明文。
-  </p>
-
-  <form method="post" action="/siyuan/save">
-    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
-    <div class="grid grid-2">
-      <div class="field">
-        <label for="siyuan_url">思源服务地址（内网 URL）</label>
-        <input id="siyuan_url" name="siyuan_url" type="url" value="{{.Runtime.SiYuanURL}}" placeholder="http://siyuan:6806" required>
-        <div class="hint">Docker 同网络部署推荐填写 <code>http://siyuan:6806</code>。</div>
-      </div>
-
-      <div class="field">
-        <label for="siyuan_token">思源 API Token</label>
-        {{if .Runtime.SiYuanTokenFromEnv}}
-          <input id="siyuan_token" type="text" value="已通过环境变量 / Docker Secret 注入 ({{.MaskedSiYuanToken}})" disabled>
-          <div class="hint">环境变量注入优先级最高，不会写入本地 SQLite 数据库。</div>
-        {{else}}
-          <input id="siyuan_token" name="siyuan_token" type="password" autocomplete="new-password" placeholder="{{if .MaskedSiYuanToken}}已配置 ({{.MaskedSiYuanToken}})，留空保持不变{{else}}请输入思源 设置→关于→API token{{end}}">
-          <div class="hint">单向写入保存，页面绝不回显原值。</div>
-        {{end}}
-      </div>
-    </div>
-
-    <div class="grid grid-2">
-      <div class="field">
-        <label for="notebook_id">目标收集笔记本</label>
-        {{if .Notebooks}}
-          <select id="notebook_id" name="notebook_id">
-            <option value="">-- 请选择目标笔记本 --</option>
-            {{range .Notebooks}}
-              <option value="{{.ID}}" {{if eq .ID $.Runtime.NotebookID}}selected{{end}} {{if .Closed}}disabled{{end}}>
-                {{.Name}} ({{.ID}}){{if .Closed}} [已关闭]{{end}}
-              </option>
-            {{end}}
-          </select>
-          <div class="hint">已实时从思源拉取 {{len .Notebooks}} 个笔记本（仅可选择未关闭的笔记本）。</div>
-        {{else}}
-          <input id="notebook_id" name="notebook_id" type="text" value="{{.Runtime.NotebookID}}" placeholder="先保存连接并点击「测试连接并拉取笔记本」">
-          <div class="hint">点击下方「测试连接并拉取笔记本」即可通过下拉菜单选择。</div>
-        {{end}}
-      </div>
-
-      <div class="field">
-        <label for="timezone">业务展示与分日时区</label>
-        <input id="timezone" name="timezone" type="text" value="{{.Runtime.Timezone}}" placeholder="Asia/Shanghai">
-        <div class="hint">决定当日文档日期（数据库内部始终按 UTC 存储）。</div>
-      </div>
-    </div>
-
-    <h3 style="margin-top:0.5rem;">默认目录与路由规则</h3>
-    <div class="grid grid-3">
-      <div class="field">
-        <label for="inbox_root">收集箱根目录</label>
-        <input id="inbox_root" name="inbox_root" type="text" value="{{.Runtime.InboxRoot}}">
-      </div>
-      <div class="field">
-        <label for="daily_subpath">每日随手记录子目录</label>
-        <input id="daily_subpath" name="daily_subpath" type="text" value="{{.Runtime.DailySubPath}}">
-      </div>
-      <div class="field">
-        <label for="bookmarks_subpath">网页收藏文档名</label>
-        <input id="bookmarks_subpath" name="bookmarks_subpath" type="text" value="{{.Runtime.BookmarksSubPath}}">
-      </div>
-      <div class="field">
-        <label for="todos_subpath">待办事项文档名</label>
-        <input id="todos_subpath" name="todos_subpath" type="text" value="{{.Runtime.TodosSubPath}}">
-      </div>
-      <div class="field">
-        <label for="attachments_subpath">附件收集文档名</label>
-        <input id="attachments_subpath" name="attachments_subpath" type="text" value="{{.Runtime.AttachmentsSubPath}}">
-      </div>
-      <div class="field">
-        <label for="articles_subpath">长文独立子文档目录</label>
-        <input id="articles_subpath" name="articles_subpath" type="text" value="{{.Runtime.ArticlesSubPath}}">
-      </div>
-    </div>
-
-    <h3 style="margin-top:0.5rem;">长文阈值与媒体配额</h3>
-    <div class="grid grid-3">
-      <div class="field">
-        <label for="long_text_threshold">长文独立建档字数阈值</label>
-        <input id="long_text_threshold" name="long_text_threshold" type="number" min="100" max="20000" value="{{.Runtime.LongTextThreshold}}">
-      </div>
-      <div class="field">
-        <label for="max_file_mb">单文件/图片上限 (MiB)</label>
-        <input id="max_file_mb" name="max_file_mb" type="number" min="1" max="100" value="{{.MaxFileMiB}}">
-      </div>
-      <div class="field">
-        <label for="max_video_mb">单视频上限 (MiB)</label>
-        <input id="max_video_mb" name="max_video_mb" type="number" min="1" max="200" value="{{.MaxVideoMiB}}">
-      </div>
-    </div>
-
-    <div class="field">
-      <label style="display:flex;align-items:center;gap:0.5rem;font-weight:500;">
-        <input type="checkbox" name="auto_create_docs" value="1" {{if .Runtime.AutoCreateDocs}}checked{{end}}>
-        允许自动按日期创建缺失的收集箱文档路径（使用 <code>createDocByParent</code> 防重）
-      </label>
-      <label style="display:flex;align-items:center;gap:0.5rem;font-weight:500;margin-top:0.35rem;">
-        <input type="checkbox" name="route_media_to_daily" value="1" {{if .Runtime.RouteMediaToDaily}}checked{{end}}>
-        纯图片/语音/视频默认归入当日随手记录（取消勾选则归入独立「附件收集」文档）
-      </label>
-    </div>
-
-    <div class="actions">
-      <button type="submit" class="btn">保存配置</button>
-    </div>
-  </form>
-
-  <hr style="border:none;border-top:1px solid var(--border);margin:1.25rem 0;">
-
-  <div class="actions">
+<div class="page-header">
+  <div>
+    <h1 class="page-title">思源与路由</h1>
+    <p class="page-desc">通过内网调用 SiYuan ≥ v3.9.0 公开 API，在所选笔记本下按月单页归档并以二级标题置顶当日记录。</p>
+  </div>
+  <div class="page-actions">
     <form method="post" action="/siyuan/test" class="inline-form">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
-      <button type="submit" class="btn btn-secondary">测试思源连接并拉取笔记本</button>
+      <button type="submit" class="btn btn-secondary btn-sm">
+        <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+        测试连接并拉取笔记本
+      </button>
     </form>
     <form method="post" action="/siyuan/init-inbox" class="inline-form">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
-      <button type="submit" class="btn btn-secondary">一键初始化收集箱目录结构</button>
+      <button type="submit" class="btn btn-secondary btn-sm">
+        <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
+        初始化当月收集文档
+      </button>
     </form>
   </div>
 </div>
+
+<form method="post" action="/siyuan/save">
+  <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+  <input type="hidden" name="full_form" value="1">
+
+  <div class="settings-section">
+    <div class="settings-meta">
+      <h2>连接与鉴权</h2>
+      <p>仅通过 Docker 内网或可信局域网访问思源内核。API Token 单向加密存储，界面绝不回显明文。</p>
+    </div>
+    <div class="card" style="margin-bottom:0;">
+      <div class="grid grid-2">
+        <div class="field">
+          <label for="siyuan_url">思源服务地址（内网 URL）</label>
+          <input id="siyuan_url" name="siyuan_url" type="url" value="{{.Runtime.SiYuanURL}}" placeholder="http://siyuan:6806" required>
+          <div class="hint">Docker 同网络部署推荐填写 <code>http://siyuan:6806</code>。</div>
+        </div>
+
+        <div class="field">
+          <label for="siyuan_token">思源 API Token</label>
+          {{if .Runtime.SiYuanTokenFromEnv}}
+            <input id="siyuan_token" type="text" value="已通过环境变量 / Docker Secret 注入 ({{.MaskedSiYuanToken}})" disabled>
+            <div class="hint">环境变量注入优先级最高，不会写入本地 SQLite 数据库。</div>
+          {{else}}
+            <input id="siyuan_token" name="siyuan_token" type="password" autocomplete="new-password" placeholder="{{if .MaskedSiYuanToken}}已配置 ({{.MaskedSiYuanToken}})，留空保持不变{{else}}请输入思源 设置→关于→API token{{end}}">
+            <div class="hint">单向写入保存，页面绝不回显原值。</div>
+          {{end}}
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="settings-section">
+    <div class="settings-meta">
+      <h2>目标笔记本与按月组织</h2>
+      <p>所有文字、链接、附件与 <code>/todo</code> 统一归入当月文档，页内以 <code>## YYYY-MM-DD</code> 二级标题最新置顶、单日记录最新置顶。</p>
+    </div>
+    <div class="card" style="margin-bottom:0;">
+      <div class="grid grid-2">
+        <div class="field">
+          <label for="notebook_id">目标收集笔记本</label>
+          {{if .Notebooks}}
+            <select id="notebook_id" name="notebook_id">
+              <option value="">-- 请选择目标笔记本 --</option>
+              {{range .Notebooks}}
+                <option value="{{.ID}}" {{if eq .ID $.Runtime.NotebookID}}selected{{end}} {{if .Closed}}disabled{{end}}>
+                  {{.Name}} ({{.ID}}){{if .Closed}} [已关闭]{{end}}
+                </option>
+              {{end}}
+            </select>
+            <div class="hint">已实时拉取 {{len .Notebooks}} 个笔记本（仅可选择未关闭的笔记本）。</div>
+          {{else}}
+            <input id="notebook_id" name="notebook_id" type="text" value="{{.Runtime.NotebookID}}" placeholder="先保存连接并点击右上角「测试连接并拉取笔记本」">
+            <div class="hint">测试连接成功后可在此下拉菜单直接选择笔记本。</div>
+          {{end}}
+        </div>
+
+        <div class="field">
+          <label for="timezone">业务展示与分日时区</label>
+          <input id="timezone" name="timezone" type="text" value="{{.Runtime.Timezone}}" placeholder="Asia/Shanghai">
+          <div class="hint">决定月度文档与当日二级标题日期（数据库内部统一按 UTC 存储）。</div>
+        </div>
+      </div>
+
+      <div class="field" style="margin-top:0.95rem;">
+        <label for="inbox_root">可选收纳父目录（留空则直接放在笔记本根目录）</label>
+        <input id="inbox_root" name="inbox_root" type="text" value="{{.Runtime.InboxRoot}}" placeholder="留空推荐：直接在目标笔记本根下创建 YYYY-MM 文档">
+        <div class="hint">如果目标笔记本专门用于收集，建议留空以实现 1 次点击直达；若需收纳在综合笔记本子目录下，可填写目录名（如 <code>收集箱</code>）。</div>
+      </div>
+
+      <div class="structure-preview">
+        <div class="structure-preview-title">当前归档结构预览</div>
+        <div>📓 {{if .Runtime.NotebookName}}{{.Runtime.NotebookName}}{{else if .Runtime.NotebookID}}{{.Runtime.NotebookID}}{{else}}所选目标笔记本{{end}}</div>
+        <div>&nbsp;&nbsp;└── 📄 <span class="structure-highlight">{{previewMonthPath .Runtime}}</span></div>
+        <div>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;├── <span class="structure-highlight">{{todayHeading .Runtime.Timezone}}</span> <span class="muted">（最新日期自动置顶）</span></div>
+        <div>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;&nbsp;├── **17:05** `[微信]` 最新记录紧贴标题下方第 1 条</div>
+        <div>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;&nbsp;└── * [ ] `/todo` 待办事项同样置顶于当日流</div>
+        <div>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└── ## 更早日期… <span class="muted">（可随时折叠历史日期）</span></div>
+      </div>
+
+      <div class="field" style="margin-top:1rem;">
+        <label class="option-card">
+          <input type="checkbox" name="auto_create_docs" value="1" {{if .Runtime.AutoCreateDocs}}checked{{end}}>
+          <span>
+            <span class="option-card-title">自动按月创建缺失文档</span>
+            <span class="option-card-desc">跨月首条消息到来时通过 <code>createDocByParent</code> 防重机制自动建档。</span>
+          </span>
+        </label>
+      </div>
+    </div>
+  </div>
+
+  <div class="settings-section">
+    <div class="settings-meta">
+      <h2>媒体上传配额</h2>
+      <p>限制单次采集允许暂存并上传至思源资源的附件大小（Telegram 单文件额外受官方 Bot API 20 MiB 上限约束）。</p>
+    </div>
+    <div class="card" style="margin-bottom:0;">
+      <div class="grid grid-2">
+        <div class="field">
+          <label for="max_file_mb">单文件 / 图片上限 (MiB)</label>
+          <input id="max_file_mb" name="max_file_mb" type="number" min="1" max="100" value="{{.MaxFileMiB}}">
+        </div>
+        <div class="field">
+          <label for="max_video_mb">单视频上限 (MiB)</label>
+          <input id="max_video_mb" name="max_video_mb" type="number" min="1" max="200" value="{{.MaxVideoMiB}}">
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="sticky-save-bar">
+    <span class="hint" style="margin:0;">若本地队列存在未决投递，系统会自动保护目标地址与笔记本不被误切换。</span>
+    <button type="submit" class="btn">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
+      保存思源与路由配置
+    </button>
+  </div>
+</form>
 {{end}}

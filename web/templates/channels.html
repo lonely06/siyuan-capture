@@ -1,185 +1,250 @@
 {{template "layout" .}}
 {{define "content"}}
-<div class="card">
-  <h2>微信 ClawBot 渠道（iLink v3.0.1 · Phase 1 核心渠道）</h2>
-  <p class="muted" style="margin-top:0;font-size:0.9rem;">
-    通过腾讯官方 iLink Bot HTTP 协议主动出站长轮询，无需公网 IP、无需 OpenClaw、无需 AI 模型。二维码在本地内存生成，绝不外泄链接。
-  </p>
-
-  <div class="grid grid-2" style="margin-top:1rem;">
-    <div>
-      <h3>当前绑定状态</h3>
-      {{if .WeChatAccount}}
-        <p style="margin:0.35rem 0;">
-          状态：
-          {{if eq .WeChatAccount.Status "active"}}
-            <span class="badge badge-ok"><span class="dot"></span>已绑定 · 正常监听</span>
-          {{else if eq .WeChatAccount.Status "auth_expired"}}
-            <span class="badge badge-err"><span class="dot"></span>凭据已失效 (-14)，请重新扫码</span>
-          {{else}}
-            <span class="badge badge-muted">{{.WeChatAccount.Status}}</span>
-          {{end}}
-        </p>
-        <p class="hint">Bot ID：<code>{{.WeChatAccount.AccountID}}</code></p>
-        <p class="hint">接入域名：<code>{{.WeChatAccount.BaseURL}}</code></p>
-        <p class="hint">绑定主人 ID：<code>{{.WeChatAccount.OwnerUserID}}</code></p>
-        {{if .WeChatState.LastError}}
-          <div class="alert alert-warn" style="margin-top:0.5rem;">最近错误：{{.WeChatState.LastError}}</div>
-        {{end}}
-        <div class="actions" style="margin-top:0.75rem;">
-          <form method="post" action="/channels/wechat/unbind" class="inline-form">
-            <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
-            <button type="submit" class="btn btn-danger btn-sm">解绑并停止监听</button>
-          </form>
-        </div>
-      {{else}}
-        <p><span class="badge badge-muted">尚未绑定微信 ClawBot</span></p>
-        <p class="hint">点击右侧按钮生成绑定二维码，使用手机微信（≥ 8.0.70）扫码确认；如触发手机安全 PIN 码校验，页面将实时弹出输入框。</p>
-      {{end}}
-    </div>
-
-    <div>
-      <h3>交互式扫码与 PIN 码绑定</h3>
-      {{template "wechat_qr_panel" .}}
-    </div>
+<div class="page-header">
+  <div>
+    <h1 class="page-title">渠道管理</h1>
+    <p class="page-desc">所有入站渠道均采用主动出站 HTTPS 长轮询与严格 Fail-Closed 白名单，无需公网 IP 或端口映射。</p>
   </div>
 </div>
 
-{{if .WeChatAccount}}
-<div class="card">
-  <h2>发送者白名单（严格 Fail-Closed）</h2>
-  <p class="muted" style="margin-top:0;font-size:0.88rem;">
-    扫码成功后自动将扫码本人 <code>ilink_user_id</code> 设为唯一白名单。未授权发送者的消息绝不落盘正文，仅记录哈希脱敏审计。若列表留空则拒绝全部入站消息。
-  </p>
-  <form method="post" action="/channels/wechat/whitelist">
-    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
-    <div class="field">
-      <label for="allowed_senders">允许的微信发送者 ID（每行一个）</label>
-      <textarea id="allowed_senders" name="allowed_senders" style="min-height:80px;">{{.AllowedSendersText}}</textarea>
-    </div>
-    <button type="submit" class="btn">保存白名单</button>
-  </form>
-</div>
-{{end}}
-
-<div class="card" id="telegram">
-  <h2>Telegram Bot 渠道（官方 Bot API 长轮询 · 独立代理）</h2>
-  <p class="muted" style="margin-top:0;font-size:0.9rem;">
-    通过 <code>https://api.telegram.org</code> 主动出站长轮询（<code>getUpdates</code>），无需公网 IP 或 Webhook。独立 HTTP/HTTPS/SOCKS5 代理仅作用于 Telegram 连接池，绝不影响国内微信与内网思源直连；单文件受 Telegram 官方 Bot API 20 MiB 下载上限约束。
-  </p>
-
-  <div class="grid grid-2" style="margin-top:1rem;">
-    <div>
-      <h3>当前运行状态</h3>
-      <p style="margin:0.35rem 0;">
-        状态：
-        {{if eq .TelegramState.Status "active"}}
-          <span class="badge badge-ok"><span class="dot"></span>已启用 · 长轮询监听中</span>
-        {{else if eq .TelegramState.Status "auth_failed"}}
-          <span class="badge badge-err"><span class="dot"></span>Token 无效或已吊销 (401)</span>
-        {{else if eq .TelegramState.Status "conflict"}}
-          <span class="badge badge-err"><span class="dot"></span>多实例冲突轮询 (409)</span>
-        {{else if eq .TelegramState.Status "error"}}
-          <span class="badge badge-warn"><span class="dot"></span>网络/代理连接异常</span>
-        {{else if eq .TelegramState.Status "disabled"}}
-          <span class="badge badge-muted"><span class="dot"></span>已停用</span>
-        {{else}}
-          <span class="badge badge-muted"><span class="dot"></span>尚未配置</span>
-        {{end}}
-      </p>
-      {{if .TelegramAccount.BotUsername}}
-        <p class="hint">Bot 用户名：<code>@{{.TelegramAccount.BotUsername}}</code>（ID：<code>{{.TelegramAccount.BotID}}</code>）</p>
-      {{else if .TelegramAccount.BotID}}
-        <p class="hint">Bot ID：<code>{{.TelegramAccount.BotID}}</code></p>
-      {{end}}
-      <p class="hint">
-        代理模式：
-        {{if .MaskedTelegramProxy}}
-          <code>{{.MaskedTelegramProxy}}</code>{{if .TelegramAccount.ProxyFromEnv}}（环境变量/Secret 注入）{{end}}
-        {{else}}
-          直连（不使用代理）
-        {{end}}
-      </p>
-      {{if .TelegramState.LastError}}
-        <div class="alert alert-warn" style="margin-top:0.5rem;">最近错误：{{.TelegramState.LastError}}</div>
-      {{end}}
-      <div class="actions" style="margin-top:0.75rem;">
-        <form method="post" action="/channels/telegram/test" class="inline-form">
-          <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
-          <button type="submit" class="btn btn-secondary btn-sm">测试连接 (getMe)</button>
-        </form>
-        {{if .TelegramAccount.Enabled}}
-        <form method="post" action="/channels/telegram/toggle" class="inline-form">
-          <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
-          <input type="hidden" name="enable" value="0">
-          <button type="submit" class="btn btn-danger btn-sm">停用长轮询</button>
-        </form>
-        {{else}}
-        <form method="post" action="/channels/telegram/toggle" class="inline-form">
-          <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
-          <input type="hidden" name="enable" value="1">
-          <button type="submit" class="btn btn-sm">启动长轮询</button>
-        </form>
-        {{end}}
+<div class="card card-flush">
+  <div class="card-head card-head-border">
+    <div class="card-title-group">
+      <div class="card-icon-badge">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>
+      </div>
+      <div>
+        <h2>微信 ClawBot 渠道</h2>
+        <p class="card-sub">腾讯官方 iLink v3.0.1 协议 · 本地内存生成二维码，绝不外泄链接</p>
       </div>
     </div>
-
     <div>
-      <h3>Bot 凭据、独立代理与白名单（严格 Fail-Closed）</h3>
-      <form method="post" action="/channels/telegram/save">
-        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      {{if .WeChatAccount}}
+        {{if eq .WeChatAccount.Status "active"}}
+          <span class="badge badge-ok"><span class="dot"></span>已绑定 · 正常监听</span>
+        {{else if eq .WeChatAccount.Status "auth_expired"}}
+          <span class="badge badge-err"><span class="dot"></span>凭据已失效 (-14)</span>
+        {{else}}
+          <span class="badge badge-muted">{{.WeChatAccount.Status}}</span>
+        {{end}}
+      {{else}}
+        <span class="badge badge-muted"><span class="dot"></span>未绑定</span>
+      {{end}}
+    </div>
+  </div>
 
-        <div class="field">
-          <label for="telegram_token">Telegram Bot Token（单向保存，绝不回显）</label>
-          {{if .TelegramAccount.TokenFromEnv}}
-            <input id="telegram_token" type="text" value="已由环境变量 / Secret 注入（只读）" disabled>
-            <div class="hint">当前掩码：<code>{{.MaskedTelegramToken}}</code>（不写入 SQLite）</div>
-          {{else}}
-            <input id="telegram_token" name="telegram_token" type="password" autocomplete="off" placeholder="{{if .MaskedTelegramToken}}留空保持现有 Token 不变（当前 {{.MaskedTelegramToken}}）{{else}}从 @BotFather 获取，例如 123456789:AAH...{{end}}">
+  <div style="padding:1.25rem 1.35rem;">
+    <div class="grid grid-2">
+      <div>
+        <h3>连接状态与身份信息</h3>
+        {{if .WeChatAccount}}
+          <div class="kv-list">
+            <div class="kv-row">
+              <span class="kv-key">Bot ID</span>
+              <span class="kv-val"><code>{{.WeChatAccount.AccountID}}</code></span>
+            </div>
+            <div class="kv-row">
+              <span class="kv-key">接入域名</span>
+              <span class="kv-val"><code>{{.WeChatAccount.BaseURL}}</code></span>
+            </div>
+            <div class="kv-row">
+              <span class="kv-key">绑定主人 ID</span>
+              <span class="kv-val"><code>{{.WeChatAccount.OwnerUserID}}</code></span>
+            </div>
+          </div>
+          {{if .WeChatState.LastError}}
+            <div class="alert alert-warn" style="margin-bottom:0.85rem;">
+              <div class="alert-body">最近错误：{{.WeChatState.LastError}}</div>
+            </div>
           {{end}}
-        </div>
+          <div class="actions" style="margin-bottom:1rem;">
+            <form method="post" action="/channels/wechat/unbind" class="inline-form">
+              <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+              <button type="submit" class="btn btn-ghost-danger btn-sm">解绑并停止监听</button>
+            </form>
+          </div>
 
-        <div class="field">
-          <label for="telegram_proxy">独立代理地址（可选，支持 http / https / socks5 / socks5h）</label>
-          {{if .TelegramAccount.ProxyFromEnv}}
-            <input id="telegram_proxy" type="text" value="已由环境变量 / Secret 注入（只读）" disabled>
-            <div class="hint">当前代理：<code>{{.MaskedTelegramProxy}}</code>（不写入 SQLite）</div>
-          {{else}}
-            <input id="telegram_proxy" name="telegram_proxy" type="text" autocomplete="off" placeholder="{{if .MaskedTelegramProxy}}留空保持现有代理（{{.MaskedTelegramProxy}}）{{else}}例如 socks5://127.0.0.1:1080 或 http://192.168.1.2:7890{{end}}">
-            {{if .MaskedTelegramProxy}}
-            <label style="margin-top:0.35rem;font-weight:500;">
-              <input type="checkbox" name="clear_proxy" value="1" style="width:auto;margin-right:0.35rem;">清除已保存的代理（恢复直连）
-            </label>
-            {{end}}
-          {{end}}
-        </div>
+          <hr class="sub-divider">
 
-        <div class="field">
-          <label for="telegram_allowed_users">允许的 Telegram 用户数字 ID（<code>from.id</code>，每行一个，留空将拒绝全部消息）</label>
-          <textarea id="telegram_allowed_users" name="allowed_users" style="min-height:72px;" placeholder="例如：123456789（仅接受纯数字 User ID，不支持 @用户名）">{{.TelegramAllowedUsersText}}</textarea>
-        </div>
+          <h3>发送者白名单（严格 Fail-Closed）</h3>
+          <p class="hint" style="margin:0 0 0.65rem;">
+            未授权发送者的消息绝不落盘正文，仅记录哈希脱敏审计。留空则拒绝全部入站消息。
+          </p>
+          <form method="post" action="/channels/wechat/whitelist">
+            <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+            <div class="field">
+              <label for="allowed_senders">允许的微信发送者 ID（每行一个）</label>
+              <textarea id="allowed_senders" name="allowed_senders" style="min-height:80px;">{{.AllowedSendersText}}</textarea>
+            </div>
+            <button type="submit" class="btn btn-sm">保存微信白名单</button>
+          </form>
+        {{else}}
+          <p class="muted" style="margin:0.25rem 0 0;">
+            尚未绑定微信 ClawBot。点击右侧按钮生成绑定二维码，使用手机微信（≥ 8.0.70）扫码确认；若触发安全 PIN 码校验，页面将实时弹出输入框。扫码成功后默认仅允许扫码本人发送消息。
+          </p>
+        {{end}}
+      </div>
 
-        <div class="field">
-          <label for="telegram_allowed_chats">允许的群组 Chat ID（可选，仅群组收集需要额外校验 <code>chat.id</code>，每行一个）</label>
-          <textarea id="telegram_allowed_chats" name="allowed_chats" style="min-height:60px;" placeholder="例如：-1001234567890（私聊无需填写此项）">{{.TelegramAllowedChatsText}}</textarea>
+      <div>
+        <h3>交互式扫码与 PIN 码绑定</h3>
+        <div class="qr-stage">
+          {{template "wechat_qr_panel" .}}
         </div>
-
-        <div class="field">
-          <label style="font-weight:500;">
-            <input type="checkbox" name="enabled" value="1" {{if .TelegramAccount.Enabled}}checked{{end}} style="width:auto;margin-right:0.35rem;">保存后立即启用 Telegram 长轮询监听
-          </label>
-        </div>
-
-        <button type="submit" class="btn">保存 Telegram 配置</button>
-      </form>
+      </div>
     </div>
   </div>
 </div>
 
-<div class="card">
-  <h2>后续规划渠道（Phase 2 其余项）</h2>
-  <p class="muted" style="margin:0;font-size:0.9rem;">
-    外部 HTTP 采集 API（<code>/api/v1/capture</code>）、独立移动端 PWA 快记页与 iOS 快捷指令模板将在后续迭代中继续交付。
+<div class="card card-flush" id="telegram">
+  <div class="card-head card-head-border">
+    <div class="card-title-group">
+      <div class="card-icon-badge">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+      </div>
+      <div>
+        <h2>Telegram Bot 渠道</h2>
+        <p class="card-sub">官方 <code>getUpdates</code> 长轮询 · 独立代理连接池（不影响国内微信与内网思源直连）</p>
+      </div>
+    </div>
+    <div class="actions">
+      {{if eq .TelegramState.Status "active"}}
+        <span class="badge badge-ok"><span class="dot"></span>长轮询监听中</span>
+      {{else if eq .TelegramState.Status "auth_failed"}}
+        <span class="badge badge-err"><span class="dot"></span>Token 失效 (401)</span>
+      {{else if eq .TelegramState.Status "conflict"}}
+        <span class="badge badge-err"><span class="dot"></span>多实例冲突 (409)</span>
+      {{else if eq .TelegramState.Status "error"}}
+        <span class="badge badge-warn"><span class="dot"></span>连接异常</span>
+      {{else if eq .TelegramState.Status "disabled"}}
+        <span class="badge badge-muted"><span class="dot"></span>已停用</span>
+      {{else}}
+        <span class="badge badge-muted"><span class="dot"></span>尚未配置</span>
+      {{end}}
+    </div>
+  </div>
+
+  <div style="padding:1.25rem 1.35rem;">
+    <div class="grid grid-2">
+      <div>
+        <h3>当前运行态</h3>
+        <div class="kv-list">
+          <div class="kv-row">
+            <span class="kv-key">Bot 身份</span>
+            <span class="kv-val">
+              {{if .TelegramAccount.BotUsername}}
+                <code>@{{.TelegramAccount.BotUsername}}</code>（<code>{{.TelegramAccount.BotID}}</code>）
+              {{else if .TelegramAccount.BotID}}
+                <code>{{.TelegramAccount.BotID}}</code>
+              {{else}}
+                <span class="muted">未测试</span>
+              {{end}}
+            </span>
+          </div>
+          <div class="kv-row">
+            <span class="kv-key">代理模式</span>
+            <span class="kv-val">
+              {{if .MaskedTelegramProxy}}
+                <code>{{.MaskedTelegramProxy}}</code>{{if .TelegramAccount.ProxyFromEnv}} <span class="muted">(Env)</span>{{end}}
+              {{else}}
+                直连（不使用代理）
+              {{end}}
+            </span>
+          </div>
+          <div class="kv-row">
+            <span class="kv-key">单文件下载上限</span>
+            <span class="kv-val">20 MiB（Telegram 官方 Bot API 限制）</span>
+          </div>
+        </div>
+
+        {{if .TelegramState.LastError}}
+          <div class="alert alert-warn" style="margin-bottom:0.85rem;">
+            <div class="alert-body">最近错误：{{.TelegramState.LastError}}</div>
+          </div>
+        {{end}}
+
+        <div class="actions">
+          <form method="post" action="/channels/telegram/test" class="inline-form">
+            <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+            <button type="submit" class="btn btn-secondary btn-sm">测试连接 (getMe)</button>
+          </form>
+          {{if .TelegramAccount.Enabled}}
+          <form method="post" action="/channels/telegram/toggle" class="inline-form">
+            <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+            <input type="hidden" name="enable" value="0">
+            <button type="submit" class="btn btn-ghost-danger btn-sm">停用长轮询</button>
+          </form>
+          {{else}}
+          <form method="post" action="/channels/telegram/toggle" class="inline-form">
+            <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+            <input type="hidden" name="enable" value="1">
+            <button type="submit" class="btn btn-sm">启动长轮询</button>
+          </form>
+          {{end}}
+        </div>
+      </div>
+
+      <div>
+        <h3>凭据、独立代理与白名单</h3>
+        <form method="post" action="/channels/telegram/save">
+          <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+
+          <div class="field">
+            <label for="telegram_token">Telegram Bot Token（单向保存，绝不回显）</label>
+            {{if .TelegramAccount.TokenFromEnv}}
+              <input id="telegram_token" type="text" value="已由环境变量 / Secret 注入（只读）" disabled>
+              <div class="hint">当前掩码：<code>{{.MaskedTelegramToken}}</code>（不写入 SQLite）</div>
+            {{else}}
+              <input id="telegram_token" name="telegram_token" type="password" autocomplete="off" placeholder="{{if .MaskedTelegramToken}}留空保持现有 Token 不变（当前 {{.MaskedTelegramToken}}）{{else}}从 @BotFather 获取，例如 123456789:AAH...{{end}}">
+            {{end}}
+          </div>
+
+          <div class="field">
+            <label for="telegram_proxy">独立代理地址（可选，http / https / socks5 / socks5h）</label>
+            {{if .TelegramAccount.ProxyFromEnv}}
+              <input id="telegram_proxy" type="text" value="已由环境变量 / Secret 注入（只读）" disabled>
+              <div class="hint">当前代理：<code>{{.MaskedTelegramProxy}}</code>（不写入 SQLite）</div>
+            {{else}}
+              <input id="telegram_proxy" name="telegram_proxy" type="text" autocomplete="off" placeholder="{{if .MaskedTelegramProxy}}留空保持现有代理（{{.MaskedTelegramProxy}}）{{else}}例如 socks5://127.0.0.1:1080 或 http://192.168.1.2:7890{{end}}">
+              {{if .MaskedTelegramProxy}}
+              <label class="option-card" style="margin-top:0.5rem;padding:0.55rem 0.75rem;">
+                <input type="checkbox" name="clear_proxy" value="1">
+                <span class="option-card-title" style="font-size:0.82rem;font-weight:500;">清除已保存的代理（恢复直连）</span>
+              </label>
+              {{end}}
+            {{end}}
+          </div>
+
+          <div class="grid grid-2">
+            <div class="field">
+              <label for="telegram_allowed_users">允许的用户数字 ID（<code>from.id</code>）</label>
+              <textarea id="telegram_allowed_users" name="allowed_users" style="min-height:72px;" placeholder="每行一个纯数字 User ID">{{.TelegramAllowedUsersText}}</textarea>
+            </div>
+            <div class="field">
+              <label for="telegram_allowed_chats">允许的群组 Chat ID（可选）</label>
+              <textarea id="telegram_allowed_chats" name="allowed_chats" style="min-height:72px;" placeholder="例如 -1001234567890（私聊留空）">{{.TelegramAllowedChatsText}}</textarea>
+            </div>
+          </div>
+
+          <div class="field">
+            <label class="option-card" style="padding:0.65rem 0.85rem;">
+              <input type="checkbox" name="enabled" value="1" {{if .TelegramAccount.Enabled}}checked{{end}}>
+              <span class="option-card-title" style="font-size:0.84rem;">保存后立即启用 Telegram 长轮询监听</span>
+            </label>
+          </div>
+
+          <button type="submit" class="btn">保存 Telegram 配置</button>
+        </form>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="card" style="background:var(--surface-subtle);box-shadow:none;">
+  <div class="card-head" style="margin-bottom:0.35rem;">
+    <h2 style="font-size:0.9rem;color:var(--muted);">后续演进规划</h2>
+  </div>
+  <p class="muted" style="margin:0;font-size:0.83rem;">
+    外部 HTTP 采集 API（<code>/api/v1/capture</code>）、独立移动端 PWA 快记页与 iOS 快捷指令模板将在后续版本持续交付。
   </p>
 </div>
 {{end}}

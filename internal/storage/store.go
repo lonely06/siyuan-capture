@@ -337,8 +337,8 @@ func (s *Store) LoadRuntimeSettings(ctx context.Context, baseCfg *config.Config)
 	if v := strings.TrimSpace(vals["notebook_name"]); v != "" {
 		rt.NotebookName = v
 	}
-	if v := strings.TrimSpace(vals["inbox_root"]); v != "" {
-		rt.InboxRoot = v
+	if v, ok := vals["inbox_root"]; ok {
+		rt.InboxRoot = strings.TrimSpace(v)
 	}
 	if v := strings.TrimSpace(vals["daily_subpath"]); v != "" {
 		rt.DailySubPath = v

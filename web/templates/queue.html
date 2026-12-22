@@ -1,14 +1,29 @@
 {{template "layout" .}}
 {{define "content"}}
-<div class="card">
-  <h2>消息队列与异常对账</h2>
-  <div class="tabs">
-    <a href="/queue?status=all" class="{{if eq .StatusFilter "all"}}active{{end}}">全部</a>
-    <a href="/queue?status=pending" class="{{if eq .StatusFilter "pending"}}active{{end}}">待处理 ({{.Stats.PendingCount}})</a>
-    <a href="/queue?status=retrying" class="{{if eq .StatusFilter "retrying"}}active{{end}}">重试中 ({{.Stats.RetryingCount}})</a>
-    <a href="/queue?status=uncertain" class="{{if eq .StatusFilter "uncertain"}}active{{end}}">待核对 ({{.Stats.UncertainCount}})</a>
-    <a href="/queue?status=failed" class="{{if eq .StatusFilter "failed"}}active{{end}}">失败 ({{.Stats.FailedCount}})</a>
-    <a href="/queue?status=completed" class="{{if eq .StatusFilter "completed"}}active{{end}}">已完成 ({{.Stats.CompletedTotal}})</a>
+<div class="page-header">
+  <div>
+    <h1 class="page-title">队列与维护</h1>
+    <p class="page-desc">查看本地持久化投递队列、执行幂等对账、生成一致性快照备份与维护管理员安全。</p>
+  </div>
+</div>
+
+<div class="card card-flush">
+  <div class="card-head card-head-border">
+    <div>
+      <h2>消息队列与异常对账</h2>
+      <p class="card-sub">超时或中断的写入先经 <code>getBlockAttrs</code> 核对远端块是否存在，绝不盲目重复写入</p>
+    </div>
+  </div>
+
+  <div style="padding:1rem 1.35rem 0;">
+    <div class="tabs">
+      <a href="/queue?status=all" class="{{if eq .StatusFilter "all"}}active{{end}}">全部</a>
+      <a href="/queue?status=pending" class="{{if eq .StatusFilter "pending"}}active{{end}}">待处理 <span class="tab-num">{{.Stats.PendingCount}}</span></a>
+      <a href="/queue?status=retrying" class="{{if eq .StatusFilter "retrying"}}active{{end}}">重试中 <span class="tab-num">{{.Stats.RetryingCount}}</span></a>
+      <a href="/queue?status=uncertain" class="{{if eq .StatusFilter "uncertain"}}active{{end}}">待核对 <span class="tab-num">{{.Stats.UncertainCount}}</span></a>
+      <a href="/queue?status=failed" class="{{if eq .StatusFilter "failed"}}active{{end}}">失败 <span class="tab-num">{{.Stats.FailedCount}}</span></a>
+      <a href="/queue?status=completed" class="{{if eq .StatusFilter "completed"}}active{{end}}">已归档 <span class="tab-num">{{.Stats.CompletedTotal}}</span></a>
+    </div>
   </div>
 
   {{if .Messages}}
@@ -17,32 +32,31 @@
       <thead>
         <tr>
           <th>时间</th>
-          <th>渠道/类型</th>
+          <th>来源 / 类型</th>
           <th>状态 / 回执</th>
-          <th>思源文档与块 ID</th>
-          <th>内容 / 附件 / 错误</th>
+          <th>思源位置与块 ID</th>
+          <th>内容 / 附件 / 诊断</th>
           <th>操作</th>
         </tr>
       </thead>
       <tbody>
         {{range .Messages}}
         <tr>
-          <td style="white-space:nowrap;">{{formatTime .CreatedAt $.Runtime.Timezone}}</td>
+          <td class="mono" style="white-space:nowrap;">{{formatTime .CreatedAt $.Runtime.Timezone}}</td>
           <td>
-            <div>{{.Channel}}</div>
-            <code>{{.MsgType}}</code>
-            <div class="hint">{{.RouteAlias}}</div>
+            <div><span class="channel-pill">{{channelLabel .Channel}}</span></div>
+            <div class="hint">{{msgTypeLabel .MsgType}}</div>
           </td>
           <td>
-            <div><span class="badge {{statusClass .Status}}">{{.Status}}</span></div>
-            <div class="hint" style="margin-top:0.25rem;">回执：{{.ReplyStatus}}</div>
+            <div><span class="badge {{statusClass .Status}}"><span class="dot"></span>{{statusLabel .Status}}</span></div>
+            <div class="hint">回执：{{replyLabel .ReplyStatus}}</div>
             {{if .ReplyError}}<div class="hint" style="color:var(--warn);">{{truncate .ReplyError 60}}</div>{{end}}
           </td>
           <td>
-            <div>{{if .SiYuanDocPath}}{{.SiYuanDocPath}}{{else}}<span class="muted">-</span>{{end}}</div>
-            {{if .SiYuanBlockID}}<code>{{.SiYuanBlockID}}</code>{{end}}
+            <div class="mono">{{if .SiYuanDocPath}}{{.SiYuanDocPath}}{{else}}<span class="muted">-</span>{{end}}</div>
+            {{if .SiYuanBlockID}}<div style="margin-top:0.25rem;"><code>{{.SiYuanBlockID}}</code></div>{{end}}
           </td>
-          <td style="max-width:320px;">
+          <td style="max-width:340px;">
             <div>{{truncate .ContentText 100}}</div>
             {{range .Attachments}}
               <div class="hint">
@@ -56,18 +70,20 @@
           </td>
           <td style="white-space:nowrap;">
             {{if eq .Status "uncertain"}}
-              <form method="post" action="/queue/{{.ID}}/reconcile" class="inline-form">
-                <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
-                <button type="submit" class="btn btn-sm">自动对账</button>
-              </form>
-              <form method="post" action="/queue/{{.ID}}/confirm" class="inline-form">
-                <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
-                <button type="submit" class="btn btn-secondary btn-sm">确认已存在</button>
-              </form>
-              <form method="post" action="/queue/{{.ID}}/abandon" class="inline-form">
-                <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
-                <button type="submit" class="btn btn-danger btn-sm">放弃</button>
-              </form>
+              <div class="actions">
+                <form method="post" action="/queue/{{.ID}}/reconcile" class="inline-form">
+                  <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+                  <button type="submit" class="btn btn-sm">自动对账</button>
+                </form>
+                <form method="post" action="/queue/{{.ID}}/confirm" class="inline-form">
+                  <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+                  <button type="submit" class="btn btn-secondary btn-sm">确认已存在</button>
+                </form>
+                <form method="post" action="/queue/{{.ID}}/abandon" class="inline-form">
+                  <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+                  <button type="submit" class="btn btn-ghost-danger btn-sm">放弃</button>
+                </form>
+              </div>
             {{else if or (eq .Status "failed") (eq .Status "retrying")}}
               {{if .CanRetryDelivery}}
                 <form method="post" action="/queue/{{.ID}}/retry" class="inline-form">
@@ -75,7 +91,7 @@
                   <button type="submit" class="btn btn-sm">手动重试</button>
                 </form>
               {{else}}
-                <span class="muted">请在来源渠道重新发送</span>
+                <span class="muted" style="font-size:0.8rem;">请在来源渠道重新发送</span>
               {{end}}
             {{else}}
               <span class="muted">-</span>
@@ -87,26 +103,48 @@
     </table>
   </div>
   {{else}}
-  <p class="muted">该筛选条件下暂无消息。</p>
+  <div class="empty-state">
+    <div class="empty-state-icon">
+      <svg class="icon icon-lg" viewBox="0 0 24 24" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+    </div>
+    <h3>当前筛选条件下暂无消息</h3>
+    <p>队列保持清空或已全部归档至思源笔记。</p>
+  </div>
   {{end}}
 </div>
 
 <div class="grid grid-2" id="security">
   <div class="card">
-    <h2>在线一致性备份（SQLite VACUUM INTO）</h2>
-    <p class="muted" style="margin-top:0;font-size:0.88rem;">
-      通过 <code>VACUUM INTO</code> 生成单文件事务一致性快照，并与未完成任务的暂存附件打包为 <code>0600</code> 权限的 <code>.tar.gz</code> 存入 <code>/data/backups/</code>（绝不直接复制活动 WAL 主库）。
-    </p>
+    <div class="card-head">
+      <div class="card-title-group">
+        <div class="card-icon-badge">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+        </div>
+        <div>
+          <h2>在线一致性备份</h2>
+          <p class="card-sub">SQLite <code>VACUUM INTO</code> 快照 + 待处理暂存附件</p>
+        </div>
+      </div>
+    </div>
+
     {{if .HasMasterKey}}
-      <div class="alert alert-ok" style="font-size:0.86rem;">
-        已启用外部 <code>SIYUAN_CAPTURE_MASTER_KEY</code>（AES-256-GCM 加密数据库内可逆会话凭据）。请妥善单独保管该主密钥。
+      <div class="alert alert-ok" style="font-size:0.83rem;">
+        <div class="alert-body">已启用外部 <code>SIYUAN_CAPTURE_MASTER_KEY</code>（AES-256-GCM 加密可逆凭据）。请单独妥善保管该主密钥。</div>
       </div>
     {{else}}
-      <div class="alert alert-warn" style="font-size:0.86rem;">
-        <strong>安全边界说明：</strong>当前未配置外部 <code>SIYUAN_CAPTURE_MASTER_KEY</code>。数据库与备份包采用 <code>0600</code> 权限保护，但其中包含可逆会话凭据，请对异地备份启用加密（如 Restic/Borg/GPG）并限制宿主机 <code>/data</code> 权限。
+      <div class="alert alert-warn" style="font-size:0.83rem;">
+        <div class="alert-body"><strong>安全边界：</strong>当前未配置外部 <code>SIYUAN_CAPTURE_MASTER_KEY</code>。备份包已设 <code>0600</code> 权限，异地存放请使用加密工具（Restic/Borg/GPG）。</div>
       </div>
     {{end}}
-    <p class="hint">当前暂存目录占用：{{.StagingUsageMB}} MiB</p>
+
+    <div class="kv-row" style="margin-top:0.75rem;">
+      <span class="kv-key">本地暂存目录占用</span>
+      <span class="kv-val mono">{{.StagingUsageMB}} / {{.StagingMaxMB}} MiB ({{.StagingPct}}%)</span>
+    </div>
+    <div class="progress-track">
+      <div class="progress-fill" style="width:{{.StagingPct}}%;"></div>
+    </div>
+
     <form method="post" action="/system/backup">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
       <button type="submit" class="btn">立即生成一致性备份快照</button>
@@ -114,32 +152,46 @@
   </div>
 
   <div class="card">
-    <h2>修改管理员登录密码</h2>
-    <p class="muted" style="margin-top:0;font-size:0.88rem;">
-      密码采用 Argon2id 单向加盐哈希存储；修改密码后将自动吊销其他活跃会话。
-    </p>
+    <div class="card-head">
+      <div class="card-title-group">
+        <div class="card-icon-badge">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+        </div>
+        <div>
+          <h2>修改管理员密码</h2>
+          <p class="card-sub">Argon2id 单向加盐哈希 · 修改后自动吊销其他活跃会话</p>
+        </div>
+      </div>
+    </div>
+
     <form method="post" action="/system/password">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
       <div class="field">
         <label for="current_password">当前密码</label>
         <input id="current_password" name="current_password" type="password" autocomplete="current-password" required>
       </div>
-      <div class="field">
-        <label for="new_password">新密码（至少 8 位）</label>
-        <input id="new_password" name="new_password" type="password" autocomplete="new-password" minlength="8" required>
+      <div class="grid grid-2">
+        <div class="field">
+          <label for="new_password">新密码（至少 8 位）</label>
+          <input id="new_password" name="new_password" type="password" autocomplete="new-password" minlength="8" required>
+        </div>
+        <div class="field">
+          <label for="confirm_password">确认新密码</label>
+          <input id="confirm_password" name="confirm_password" type="password" autocomplete="new-password" minlength="8" required>
+        </div>
       </div>
-      <div class="field">
-        <label for="confirm_password">确认新密码</label>
-        <input id="confirm_password" name="confirm_password" type="password" autocomplete="new-password" minlength="8" required>
-      </div>
-      <button type="submit" class="btn">更新管理员密码</button>
+      <button type="submit" class="btn" style="margin-top:0.25rem;">更新管理员密码</button>
     </form>
   </div>
 </div>
 
-<div class="card">
-  <h2>脱敏安全审计日志（最近 30 条）</h2>
-  <p class="muted" style="margin-top:0;font-size:0.86rem;">未授权发送者仅记录哈希摘要，绝不留存任何未授权正文或敏感凭据。</p>
+<div class="card card-flush">
+  <div class="card-head card-head-border">
+    <div>
+      <h2>脱敏安全审计日志</h2>
+      <p class="card-sub">最近 30 条事件 · 未授权发送者仅记录哈希摘要，绝不留存正文或凭据</p>
+    </div>
+  </div>
   {{if .AuditEvents}}
   <div class="table-wrap">
     <table>
@@ -147,7 +199,7 @@
         <tr>
           <th>时间</th>
           <th>事件</th>
-          <th>渠道</th>
+          <th>来源</th>
           <th>主体哈希</th>
           <th>详情</th>
         </tr>
@@ -155,9 +207,9 @@
       <tbody>
         {{range .AuditEvents}}
         <tr>
-          <td style="white-space:nowrap;">{{formatTime .CreatedAt $.Runtime.Timezone}}</td>
+          <td class="mono" style="white-space:nowrap;">{{formatTime .CreatedAt $.Runtime.Timezone}}</td>
           <td><code>{{.EventType}}</code></td>
-          <td>{{.Channel}}</td>
+          <td><span class="channel-pill">{{channelLabel .Channel}}</span></td>
           <td><code>{{.ActorHash}}</code></td>
           <td>{{.Detail}}</td>
         </tr>
@@ -166,7 +218,9 @@
     </table>
   </div>
   {{else}}
-  <p class="muted">暂无审计记录。</p>
+  <div class="empty-state">
+    <h3>暂无审计记录</h3>
+  </div>
   {{end}}
 </div>
 {{end}}

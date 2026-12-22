@@ -110,6 +110,90 @@ func NewServer(d Deps) (*Server, error) {
 				return "badge-muted"
 			}
 		},
+		"statusLabel": func(status string) string {
+			switch status {
+			case storage.StatusCompleted:
+				return "已归档"
+			case storage.StatusPending:
+				return "待处理"
+			case storage.StatusProcessing:
+				return "投递中"
+			case storage.StatusRetrying:
+				return "重试中"
+			case storage.StatusUncertain:
+				return "待核对"
+			case storage.StatusFailed:
+				return "失败"
+			default:
+				return status
+			}
+		},
+		"channelLabel": func(ch string) string {
+			switch ch {
+			case "wechat":
+				return "微信"
+			case "telegram":
+				return "Telegram"
+			case "web":
+				return "网页快记"
+			case "siyuan":
+				return "思源"
+			case "system":
+				return "系统"
+			case "queue":
+				return "队列"
+			default:
+				return ch
+			}
+		},
+		"replyLabel": func(rs string) string {
+			switch rs {
+			case storage.ReplySent:
+				return "已回执"
+			case storage.ReplyPending:
+				return "待回执"
+			case storage.ReplySkipped:
+				return "免回执"
+			case storage.ReplyFailed:
+				return "回执失败"
+			default:
+				return rs
+			}
+		},
+		"msgTypeLabel": func(mt string) string {
+			switch mt {
+			case "text":
+				return "文本"
+			case "link":
+				return "链接"
+			case "image":
+				return "图片"
+			case "voice":
+				return "语音"
+			case "video":
+				return "视频"
+			case "file":
+				return "文件"
+			case "mixed":
+				return "图文混合"
+			default:
+				return mt
+			}
+		},
+		"previewMonthPath": func(rt config.RuntimeSettings) string {
+			segs := core.BuildTargetSegments(rt, core.RouteDailyInbox, time.Now().UTC())
+			return strings.Join(segs, " / ")
+		},
+		"todayHeading": func(tzName string) string {
+			loc, err := time.LoadLocation(tzName)
+			if err != nil {
+				loc = time.UTC
+			}
+			return "## " + time.Now().In(loc).Format("2006-01-02")
+		},
+		"addInt": func(a, b int) int {
+			return a + b
+		},
 		"formatBytes": func(n int64) string {
 			switch {
 			case n >= 1<<20:

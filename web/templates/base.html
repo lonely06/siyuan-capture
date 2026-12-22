@@ -16,18 +16,39 @@
       <a class="brand" href="/">
         <img class="brand-icon" src="/static/icon-64.png" alt="siyuan-capture">
         <span>
-          思源快记
-          <span class="brand-sub">siyuan-capture · 随处记录，归于思源</span>
+          <span class="brand-title">思源快记 <span class="brand-version">v{{.AppVersion}}</span></span>
+          <span class="brand-sub">随处记录，归于思源</span>
         </span>
       </a>
+
       <nav class="nav" aria-label="主导航">
-        <a href="/" class="{{if eq .ActiveNav "dashboard"}}active{{end}}"{{if eq .ActiveNav "dashboard"}} aria-current="page"{{end}}>概览与快记</a>
-        <a href="/channels" class="{{if eq .ActiveNav "channels"}}active{{end}}"{{if eq .ActiveNav "channels"}} aria-current="page"{{end}}>渠道管理</a>
-        <a href="/siyuan" class="{{if eq .ActiveNav "siyuan"}}active{{end}}"{{if eq .ActiveNav "siyuan"}} aria-current="page"{{end}}>思源与路由</a>
-        <a href="/queue" class="{{if eq .ActiveNav "queue"}}active{{end}}"{{if eq .ActiveNav "queue"}} aria-current="page"{{end}}>队列与维护</a>
+        <div class="nav-pills">
+          <a href="/" class="{{if eq .ActiveNav "dashboard"}}active{{end}}"{{if eq .ActiveNav "dashboard"}} aria-current="page"{{end}}>
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg>
+            概览与快记
+          </a>
+          <a href="/channels" class="{{if eq .ActiveNav "channels"}}active{{end}}"{{if eq .ActiveNav "channels"}} aria-current="page"{{end}}>
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+            渠道管理
+          </a>
+          <a href="/siyuan" class="{{if eq .ActiveNav "siyuan"}}active{{end}}"{{if eq .ActiveNav "siyuan"}} aria-current="page"{{end}}>
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+            思源与路由
+          </a>
+          {{$alertCnt := addInt .Stats.FailedCount .Stats.UncertainCount}}
+          <a href="/queue" class="{{if eq .ActiveNav "queue"}}active{{end}}"{{if eq .ActiveNav "queue"}} aria-current="page"{{end}}>
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h10"/></svg>
+            队列与维护
+            {{if gt $alertCnt 0}}<span class="nav-count">{{$alertCnt}}</span>{{end}}
+          </a>
+        </div>
+        <span class="nav-sep" aria-hidden="true"></span>
         <form method="post" action="/logout" class="inline-form">
           <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
-          <button type="submit" class="link-btn">退出</button>
+          <button type="submit" class="link-btn" title="退出登录">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+            退出
+          </button>
         </form>
       </nav>
     </div>
@@ -36,30 +57,50 @@
   <main class="container">
     {{if .MustChangePassword}}
     <div class="alert alert-warn" role="alert">
-      <strong>安全提醒：</strong>当前正在使用首次启动生成的一次性引导口令。请尽快前往
-      <a href="/queue#security">队列与维护 → 修改管理员密码</a> 设置您的个人密码。
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+      <div class="alert-body">
+        <strong>安全提醒：</strong>当前正在使用首次启动生成的一次性引导口令。请尽快前往
+        <a href="/queue#security">队列与维护 → 修改管理员密码</a> 设置您的个人密码。
+      </div>
     </div>
     {{end}}
     {{if .WeChatAuthExpired}}
     <div class="alert alert-err" role="alert">
-      <strong>微信会话已失效（errcode=-14）：</strong>长轮询已自动熔断停止，请前往
-      <a href="/channels">渠道管理</a> 重新扫码绑定微信 ClawBot。
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+      <div class="alert-body">
+        <strong>微信会话已失效（errcode=-14）：</strong>长轮询已自动熔断停止，请前往
+        <a href="/channels">渠道管理</a> 重新扫码绑定微信 ClawBot。
+      </div>
     </div>
     {{end}}
     {{if .TelegramAlert}}
     <div class="alert alert-err" role="alert">
-      <strong>Telegram 渠道告警：</strong>{{.TelegramAlert}}
-      <a href="/channels#telegram">前往处理</a>
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+      <div class="alert-body">
+        <strong>Telegram 渠道告警：</strong>{{.TelegramAlert}}
+        <a href="/channels#telegram">前往处理</a>
+      </div>
     </div>
     {{end}}
     {{if .FlashOK}}
-    <div class="alert alert-ok" role="status">{{.FlashOK}}</div>
+    <div class="alert alert-ok" role="status">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+      <div class="alert-body">{{.FlashOK}}</div>
+    </div>
     {{end}}
     {{if .FlashErr}}
-    <div class="alert alert-err" role="alert">{{.FlashErr}}</div>
+    <div class="alert alert-err" role="alert">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>
+      <div class="alert-body">{{.FlashErr}}</div>
+    </div>
     {{end}}
 
     {{block "content" .}}{{end}}
+
+    <footer class="footer-note">
+      <span>思源快记 · siyuan-capture v{{.AppVersion}} · SQLite WAL 本地可靠队列</span>
+      <span>分日时区：{{.Runtime.Timezone}}</span>
+    </footer>
   </main>
 </body>
 </html>

@@ -344,20 +344,22 @@ func (w *Worker) deliverMessage(ctx, stateCtx context.Context, msg *storage.Mess
 		})
 	}
 
-	// Step 2: Resolve or create target SiYuan document
+	// Step 2: 解析或创建按月目标文档，并为月度流式页面确保当日 ## YYYY-MM-DD 二级标题置顶就绪
 	loc, locErr := time.LoadLocation(rt.Timezone)
 	if locErr != nil {
 		loc = time.UTC
 	}
+	localTime := msg.CreatedAt.In(loc)
+	dateKey := localTime.Format("2006-01-02")
 	segments := BuildTargetSegments(rt, msg.RouteAlias, msg.CreatedAt)
-	var docID, docPath string
+	var docID, docPath, dailyHeadingID string
 
 	if msg.RouteAlias == RouteArticles {
 		docTitle := msg.Title
 		if docTitle == "" {
 			docTitle = extractShortTitle(msg.ContentText)
 		}
-		datedTitle := msg.CreatedAt.In(loc).Format("2006-01-02") + " " + docTitle
+		datedTitle := dateKey + " " + docTitle
 		if msg.SiYuanDocID != "" {
 			docID = msg.SiYuanDocID
 			docPath = msg.SiYuanDocPath
@@ -384,8 +386,14 @@ func (w *Worker) deliverMessage(ctx, stateCtx context.Context, msg *storage.Mess
 			w.scheduleRetry(stateCtx, msg, fmt.Errorf("解析/创建目标文档失败: %w", rErr), false)
 			return
 		}
+		headingID, hErr := syClient.EnsureDailyHeading(ctx, rt.NotebookID, resolvedDocID, dateKey)
+		if hErr != nil {
+			w.scheduleRetry(stateCtx, msg, fmt.Errorf("准备当日日期标题失败: %w", hErr), false)
+			return
+		}
 		docID = resolvedDocID
-		docPath = strings.Join(segments, "/")
+		dailyHeadingID = headingID
+		docPath = strings.Join(segments, "/") + " # " + dateKey
 	}
 
 	// Step 3: Lookup recent local block mapping if ref_msg carried only svr_id
@@ -431,11 +439,19 @@ func (w *Worker) deliverMessage(ctx, stateCtx context.Context, msg *storage.Mess
 		return
 	}
 
-	// Step 5: Atomic single-call appendBlock with inline Kramdown IAL
-	returnedID, appendErr := syClient.AppendBlock(ctx, docID, renderedMD)
-	if appendErr == nil {
+	// Step 5: 单次原子写入（月度流式页面紧贴当日二级标题正下方日内倒序置顶；独立子文档走 appendBlock）
+	var (
+		returnedID string
+		writeErr   error
+	)
+	if dailyHeadingID != "" {
+		returnedID, writeErr = syClient.InsertBlockAfter(ctx, dailyHeadingID, renderedMD)
+	} else {
+		returnedID, writeErr = syClient.AppendBlock(ctx, docID, renderedMD)
+	}
+	if writeErr == nil {
 		if returnedID != "" && returnedID != blockID {
-			w.logger.Warn("siyuan appendBlock returned different block ID than deterministic IAL",
+			w.logger.Warn("siyuan block write returned different block ID than deterministic IAL",
 				"msg_id", msg.ID, "expected_block_id", blockID, "returned_block_id", returnedID)
 		}
 		replyText := buildSuccessReply(docPath, msg)
@@ -448,8 +464,8 @@ func (w *Worker) deliverMessage(ctx, stateCtx context.Context, msg *storage.Mess
 	}
 
 	// Step 6: Write call failed or timed out AFTER write_started=1 -> reconcile via getBlockAttrs!
-	w.logger.Warn("siyuan appendBlock error after write_started=1, reconciling via getBlockAttrs",
-		"msg_id", msg.ID, "block_id", blockID, "err", appendErr)
+	w.logger.Warn("siyuan block write error after write_started=1, reconciling via getBlockAttrs",
+		"msg_id", msg.ID, "block_id", blockID, "err", writeErr)
 
 	msg.SiYuanBlockID = blockID
 	msg.SiYuanDocID = docID
@@ -461,7 +477,7 @@ func (w *Worker) deliverMessage(ctx, stateCtx context.Context, msg *storage.Mess
 	}
 
 	// If still ambiguous (e.g. SiYuan timed out / went offline during write), move to 'uncertain'!
-	w.logQueueUpdate(msg.ID, w.store.MarkUncertain(stateCtx, msg.ID, fmt.Sprintf("写入后响应异常待对账: %v", appendErr)))
+	w.logQueueUpdate(msg.ID, w.store.MarkUncertain(stateCtx, msg.ID, fmt.Sprintf("写入后响应异常待对账: %v", writeErr)))
 }
 
 // ReconcileUncertain checks all 'uncertain' messages against SiYuan /api/attr/getBlockAttrs.
@@ -646,7 +662,7 @@ func (w *Worker) DispatchReplies(ctx context.Context) {
 	}
 }
 
-// InitializeInboxStructure creates the base inbox folder hierarchy in the selected SiYuan notebook.
+// InitializeInboxStructure 在所选目标笔记本中初始化当月收集文档（YYYY-MM）及今日二级标题。
 func (w *Worker) InitializeInboxStructure(ctx context.Context) error {
 	rt, err := w.store.LoadRuntimeSettings(ctx, w.baseCfg)
 	if err != nil {
@@ -663,25 +679,26 @@ func (w *Worker) InitializeInboxStructure(ctx context.Context) error {
 		return err
 	}
 
-	root := fallbackStr(rt.InboxRoot, "收集箱")
-	paths := [][]string{
-		{root, fallbackStr(rt.DailySubPath, "随手记录")},
-		{root, fallbackStr(rt.BookmarksSubPath, "网页收藏")},
-		{root, fallbackStr(rt.TodosSubPath, "待办事项")},
-		{root, fallbackStr(rt.AttachmentsSubPath, "附件收集")},
-		{root, fallbackStr(rt.ArticlesSubPath, "长文记录")},
+	loc, locErr := time.LoadLocation(rt.Timezone)
+	if locErr != nil {
+		loc = time.UTC
 	}
-	for _, segs := range paths {
-		if _, err := syClient.EnsureDocPath(ctx, rt.NotebookID, segs, true); err != nil {
-			return fmt.Errorf("初始化目录 %s 失败: %w", strings.Join(segs, "/"), err)
-		}
+	now := time.Now().UTC()
+	dateKey := now.In(loc).Format("2006-01-02")
+	segs := BuildTargetSegments(rt, RouteDailyInbox, now)
+	docID, err := syClient.EnsureDocPath(ctx, rt.NotebookID, segs, true)
+	if err != nil {
+		return fmt.Errorf("初始化当月文档 %s 失败: %w", strings.Join(segs, "/"), err)
+	}
+	if _, err := syClient.EnsureDailyHeading(ctx, rt.NotebookID, docID, dateKey); err != nil {
+		return fmt.Errorf("初始化今日日期标题 %s 失败: %w", dateKey, err)
 	}
 	rt.InboxInitialized = true
 	if err := w.store.SaveRuntimeSettings(ctx, rt, false, rt.SiYuanTokenFromEnv); err != nil {
 		return err
 	}
 	_ = w.store.AddAuditEvent(ctx, "inbox_initialized", "siyuan", "admin",
-		fmt.Sprintf("initialized inbox under notebook=%s root=%s", rt.NotebookID, root))
+		fmt.Sprintf("initialized monthly doc notebook=%s path=%s date=%s", rt.NotebookID, strings.Join(segs, "/"), dateKey))
 	return nil
 }
 

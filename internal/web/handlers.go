@@ -689,8 +689,8 @@ func (s *Server) handleSiYuanSave(w http.ResponseWriter, r *http.Request, sess *
 		}
 		rt.Timezone = tz
 	}
-	if v := strings.TrimSpace(r.FormValue("inbox_root")); v != "" {
-		rt.InboxRoot = v
+	if _, ok := r.Form["inbox_root"]; ok {
+		rt.InboxRoot = strings.TrimSpace(r.FormValue("inbox_root"))
 	}
 	if v := strings.TrimSpace(r.FormValue("daily_subpath")); v != "" {
 		rt.DailySubPath = v
@@ -731,8 +731,14 @@ func (s *Server) handleSiYuanSave(w http.ResponseWriter, r *http.Request, sess *
 		}
 		rt.MaxVideoBytes = mb << 20
 	}
-	rt.AutoCreateDocs = r.FormValue("auto_create_docs") == "1"
-	rt.RouteMediaToDaily = r.FormValue("route_media_to_daily") == "1"
+	if r.FormValue("full_form") == "1" {
+		rt.AutoCreateDocs = r.FormValue("auto_create_docs") == "1"
+	} else if _, ok := r.Form["auto_create_docs"]; ok {
+		rt.AutoCreateDocs = r.FormValue("auto_create_docs") == "1"
+	}
+	if _, ok := r.Form["route_media_to_daily"]; ok {
+		rt.RouteMediaToDaily = r.FormValue("route_media_to_daily") == "1"
+	}
 
 	// 先原子保存并验证队列边界：拒绝的地址不能收到连接请求或旧 Token。
 	if err := s.store.SaveRuntimeSettings(ctx, rt, updateToken, rt.SiYuanTokenFromEnv); err != nil {
@@ -779,10 +785,10 @@ func (s *Server) handleSiYuanTest(w http.ResponseWriter, r *http.Request, sess *
 
 func (s *Server) handleSiYuanInitInbox(w http.ResponseWriter, r *http.Request, sess *storage.Session) {
 	if err := s.worker.InitializeInboxStructure(r.Context()); err != nil {
-		redirectWithFlash(w, r, "/siyuan", "", "初始化收集箱目录失败: "+security.RedactString(err.Error()))
+		redirectWithFlash(w, r, "/siyuan", "", "初始化当月收集文档失败: "+security.RedactString(err.Error()))
 		return
 	}
-	redirectWithFlash(w, r, "/siyuan", "已在目标笔记本中初始化默认收集箱目录结构！", "")
+	redirectWithFlash(w, r, "/siyuan", "已在目标笔记本中初始化当月收集文档与今日日期标题！", "")
 }
 
 // --- 4. Queue, Reconciliation, Audit, Backup & Password ---
@@ -796,6 +802,14 @@ func (s *Server) handleQueuePage(w http.ResponseWriter, r *http.Request, sess *s
 	msgs, _ := s.store.ListMessages(r.Context(), statusFilter, "all", 100)
 	audits, _ := s.store.ListAuditEvents(r.Context(), 30)
 	usageBytes, _ := s.stager.CurrentUsageBytes()
+	maxStaging := base.Runtime.MaxStagingBytes
+	if maxStaging <= 0 {
+		maxStaging = 1 << 30
+	}
+	usagePct := int((usageBytes * 100) / maxStaging)
+	if usagePct > 100 {
+		usagePct = 100
+	}
 
 	s.renderPage(w, "queue", struct {
 		baseViewData
@@ -804,6 +818,8 @@ func (s *Server) handleQueuePage(w http.ResponseWriter, r *http.Request, sess *s
 		AuditEvents    []storage.AuditEvent
 		HasMasterKey   bool
 		StagingUsageMB string
+		StagingMaxMB   string
+		StagingPct     int
 	}{
 		baseViewData:   base,
 		StatusFilter:   statusFilter,
@@ -811,6 +827,8 @@ func (s *Server) handleQueuePage(w http.ResponseWriter, r *http.Request, sess *s
 		AuditEvents:    audits,
 		HasMasterKey:   s.store.HasMasterKey(),
 		StagingUsageMB: fmt.Sprintf("%.2f", float64(usageBytes)/(1024*1024)),
+		StagingMaxMB:   fmt.Sprintf("%.0f", float64(maxStaging)/(1024*1024)),
+		StagingPct:     usagePct,
 	})
 }
 

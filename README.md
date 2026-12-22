@@ -19,7 +19,7 @@
 
 | 已支持 | 行为 |
 | --- | --- |
-| 微信文字、链接 | 普通文字写入当日随手记录，单独发送的 URL 存为书签，不抓取网页。 |
+| 微信文字、链接 | 普通文字与链接统一写入目标笔记本的当月文档（`YYYY-MM`），页内按 `## YYYY-MM-DD` 二级标题置顶，不抓取外部网页。 |
 | 微信图片、语音、视频和普通文件 | 下载到本地暂存，再上传思源。语音尝试转为 WAV，转码失败时保留已下载的原始 SILK；微信已有的转写文字可随记录保留。 |
 | 微信引用 | 保留可用的引用摘要；能匹配已存记录时尝试生成思源块引用。 |
 | Telegram Bot | 官方 `getUpdates` 长轮询与独立 HTTP/HTTPS/SOCKS5 代理（不影响微信与内网思源直连），支持文本（含 `text_link` 还原）、多图相册合并、图片/文档/语音/音频/视频、转发与引用块关联，按 `from.id`（群组额外校验 `chat.id`）严格白名单放行；单文件受 Telegram 官方 Bot API 20 MiB 上限约束。 |
@@ -36,12 +36,12 @@
 
 #### A. 使用发布镜像（推荐，不需要构建）
 
-以已发布的 [v0.1.0](https://github.com/lonely06/siyuan-capture/releases/tag/v0.1.0) 为例。镜像为 `ghcr.io/lonely06/siyuan-capture:0.1.0`，支持 `linux/amd64` 和 `linux/arm64`。只需在新目录下载这个版本的部署文件，不必克隆源码。
+以已发布的 [v0.2.0](https://github.com/lonely06/siyuan-capture/releases/tag/v0.2.0) 为例。镜像为 `ghcr.io/lonely06/siyuan-capture:0.2.0`，支持 `linux/amd64` 和 `linux/arm64`。只需在新目录下载这个版本的部署文件，不必克隆源码。
 
 ```bash
 mkdir siyuan-capture && cd siyuan-capture &&
-  curl -fLO https://raw.githubusercontent.com/lonely06/siyuan-capture/v0.1.0/compose.yaml &&
-  curl -fLO https://raw.githubusercontent.com/lonely06/siyuan-capture/v0.1.0/.env.example &&
+  curl -fLO https://raw.githubusercontent.com/lonely06/siyuan-capture/v0.2.0/compose.yaml &&
+  curl -fLO https://raw.githubusercontent.com/lonely06/siyuan-capture/v0.2.0/.env.example &&
   cp .env.example .env &&
   mkdir data
 ```
@@ -50,23 +50,23 @@ mkdir siyuan-capture && cd siyuan-capture &&
 
 ```bash
 docker compose config -q &&
-  docker pull ghcr.io/lonely06/siyuan-capture:0.1.0 &&
-  docker image tag ghcr.io/lonely06/siyuan-capture:0.1.0 siyuan-capture:0.1.0 &&
+  docker pull ghcr.io/lonely06/siyuan-capture:0.2.0 &&
+  docker image tag ghcr.io/lonely06/siyuan-capture:0.2.0 siyuan-capture:0.2.0 &&
   docker compose up -d --no-build --pull never
 ```
 
-发布镜像被标记为 Compose 在该版本中使用的本地名称 `siyuan-capture:0.1.0`，不用改 `compose.yaml` 里的镜像或构建配置。`--no-build --pull never` 只使用已准备好的本地镜像，缺少镜像会报错，不会构建或拉取。升级时按 [Releases](https://github.com/lonely06/siyuan-capture/releases) 选择明确版本，使用匹配的 Compose 与镜像标签，保留现有 `data/`、`.env` 和定制的网络设置；不使用 `latest`。
+发布镜像被标记为 Compose 在该版本中使用的本地名称 `siyuan-capture:0.2.0`，不用改 `compose.yaml` 里的镜像或构建配置。`--no-build --pull never` 只使用已准备好的本地镜像，缺少镜像会报错，不会构建或拉取。升级时按 [Releases](https://github.com/lonely06/siyuan-capture/releases) 选择明确版本，使用匹配的 Compose 与镜像标签，保留现有 `data/`、`.env` 和定制的网络设置；不使用 `latest`。
 
 #### B. 导入离线镜像（部署机无法访问 GHCR）
 
-在可联网的机器上取得上面同一版本的两个部署文件，并从 [v0.1.0 附件](https://github.com/lonely06/siyuan-capture/releases/expanded_assets/v0.1.0) 下载对应架构的离线镜像包及 `SHA256SUMS.txt`，再一起传到部署机。准备 `.env`、`data/` 和网络后，在同一目录运行（ARM64 把文件名里的 `amd64` 改为 `arm64`）：
+在可联网的机器上取得上面同一版本的两个部署文件，并从 [v0.2.0 附件](https://github.com/lonely06/siyuan-capture/releases/expanded_assets/v0.2.0) 下载对应架构的离线镜像包及 `SHA256SUMS.txt`，再一起传到部署机。准备 `.env`、`data/` 和网络后，在同一目录运行（ARM64 把文件名里的 `amd64` 改为 `arm64`）：
 
 ```bash
-asset=siyuan-capture_0.1.0_docker_linux_amd64.tar.gz
+asset=siyuan-capture_0.2.0_docker_linux_amd64.tar.gz
 grep -F "  $asset" SHA256SUMS.txt | sha256sum -c - &&
   docker compose config -q &&
   docker load -i "$asset" &&
-  docker image tag ghcr.io/lonely06/siyuan-capture:0.1.0 siyuan-capture:0.1.0 &&
+  docker image tag ghcr.io/lonely06/siyuan-capture:0.2.0 siyuan-capture:0.2.0 &&
   docker compose up -d --no-build --pull never
 ```
 
@@ -112,15 +112,14 @@ cp .env.example .env
 
 直接发消息即可。想明确指定归档位置时，在微信里加上命令：
 
-| 发给 ClawBot | 用途 |
+| 发给 ClawBot / Telegram | 用途 |
 | --- | --- |
-| `/note 周五整理资料` 或 `/diary 今天的记录` | 写到当天的随手记录。 |
-| `/todo 检查备份` | 写到待办事项。 |
-| `/link https://example.com 参考资料` | 写到网页收藏，不访问链接。 |
-| `/doc 标题` 后换行写正文 | 创建独立长文子文档。 |
+| 直接发文字、链接或附件 | 统一写入当月文档（`YYYY-MM`）的 `## YYYY-MM-DD` 二级标题正下方（最新置顶）。 |
+| `/todo 检查备份` | 以思源任务列表（`* [ ]`）置顶写入当日标题下。 |
+| `/doc 标题` 后换行写正文 | 在当月文档下创建独立子文档。 |
 | `/status`、`/help` | 查看连接与队列状态，或查看帮助。 |
 
-默认在所选笔记本下使用 **收集箱**，分为随手记录、网页收藏、待办事项、附件收集和长文记录，可在后台调整。媒体存在大小和暂存配额；附件格式不受支持、下载失败或超过限制时，请以队列中的实际结果为准。
+默认直接在所选笔记本下按月生成 `YYYY-MM` 文档，页内以 `## YYYY-MM-DD` 二级标题倒序置顶组织每日记录（单日记录同样最新置顶），可在后台按需设置可选父目录。媒体存在大小和暂存配额；附件格式不受支持、下载失败或超过限制时，请以队列中的实际结果为准。
 
 ## 备份与排错
 

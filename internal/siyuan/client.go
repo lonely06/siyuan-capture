@@ -692,14 +692,8 @@ func (c *Client) UploadAsset(ctx context.Context, filePath, uploadName, mimeType
 	return "", errors.New("siyuan asset upload returned no asset path in succFiles or succMap")
 }
 
-// AppendBlock calls /api/block/appendBlock to atomically insert a Markdown block with inline Kramdown IAL.
-func (c *Client) AppendBlock(ctx context.Context, parentDocID, markdown string) (string, error) {
-	req := map[string]any{
-		"dataType": "markdown",
-		"data":     markdown,
-		"parentID": parentDocID,
-	}
-	data, err := c.postJSON(ctx, "/api/block/appendBlock", req)
+func (c *Client) writeBlockOp(ctx context.Context, apiPath string, req map[string]any) (string, error) {
+	data, err := c.postJSON(ctx, apiPath, req)
 	if err != nil {
 		return "", err
 	}
@@ -719,6 +713,71 @@ func (c *Client) AppendBlock(ctx context.Context, parentDocID, markdown string) 
 		}
 	}
 	return "", nil
+}
+
+// AppendBlock calls /api/block/appendBlock to atomically insert a Markdown block with inline Kramdown IAL.
+func (c *Client) AppendBlock(ctx context.Context, parentDocID, markdown string) (string, error) {
+	return c.writeBlockOp(ctx, "/api/block/appendBlock", map[string]any{
+		"dataType": "markdown",
+		"data":     markdown,
+		"parentID": parentDocID,
+	})
+}
+
+// PrependBlock 调用公开接口 /api/block/prependBlock 将块前置插入到父容器（如月度文档）最顶部。
+func (c *Client) PrependBlock(ctx context.Context, parentID, markdown string) (string, error) {
+	return c.writeBlockOp(ctx, "/api/block/prependBlock", map[string]any{
+		"dataType": "markdown",
+		"data":     markdown,
+		"parentID": parentID,
+	})
+}
+
+// InsertBlockAfter 调用公开接口 /api/block/insertBlock 将新块紧贴插入在 previousID 之后（用于日期二级标题下日内倒序置顶）。
+func (c *Client) InsertBlockAfter(ctx context.Context, previousID, markdown string) (string, error) {
+	return c.writeBlockOp(ctx, "/api/block/insertBlock", map[string]any{
+		"dataType":   "markdown",
+		"data":       markdown,
+		"previousID": previousID,
+	})
+}
+
+// UnfoldBlock 调用公开接口 /api/block/unfoldBlock 展开处于折叠状态的标题块，避免新插记录被折叠隐藏。
+func (c *Client) UnfoldBlock(ctx context.Context, blockID string) error {
+	_, err := c.postJSON(ctx, "/api/block/unfoldBlock", map[string]any{"id": blockID})
+	return err
+}
+
+// EnsureDailyHeading 确保月度文档中存在当日 ## YYYY-MM-DD 二级标题块；
+// 新日期通过 PrependBlock 置顶在文档最上方，若已有标题被折叠则自动展开，被误删时自动补建。
+func (c *Client) EnsureDailyHeading(ctx context.Context, notebookID, docID, dateKey string) (string, error) {
+	if strings.TrimSpace(docID) == "" || strings.TrimSpace(dateKey) == "" {
+		return "", errors.New("docID and dateKey are required for daily heading")
+	}
+	unlock := c.lockDocKey(notebookID + "\x00heading\x00" + docID)
+	defer unlock()
+
+	headingID := DeterministicDateHeadingID(notebookID, docID, dateKey)
+	attrs, err := c.GetBlockAttrs(ctx, headingID)
+	if err == nil {
+		if attrs["fold"] == "1" {
+			_ = c.UnfoldBlock(ctx, headingID)
+		}
+		return headingID, nil
+	}
+	if !errors.Is(err, ErrBlockNotFound) {
+		return "", err
+	}
+
+	headingMD := BuildDateHeadingMarkdown(headingID, dateKey)
+	if _, pErr := c.PrependBlock(ctx, docID, headingMD); pErr != nil {
+		// 若 PrependBlock 响应中断但远端已落盘，通过 getBlockAttrs 确认后直接复用，避免重复标题。
+		if _, gErr := c.GetBlockAttrs(ctx, headingID); gErr == nil {
+			return headingID, nil
+		}
+		return "", pErr
+	}
+	return headingID, nil
 }
 
 // GetBlockAttrs calls /api/attr/getBlockAttrs (public API!) for deterministic block-ID reconciliation.

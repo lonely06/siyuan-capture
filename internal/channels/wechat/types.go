@@ -12,8 +12,8 @@ const (
 	DefaultBaseURL         = "https://ilinkai.weixin.qq.com"
 	DefaultCDNBaseURL      = "https://novac2c.cdn.weixin.qq.com/c2c"
 	UpstreamProtocolVer    = "3.0.1"
-	ChannelVersionString   = "3.0.1/siyuan-capture-0.1.0"
-	BotAgentString         = "siyuan-capture/0.1.0"
+	ChannelVersionString   = "3.0.1/siyuan-capture-0.2.0"
+	BotAgentString         = "siyuan-capture/0.2.0"
 	ILinkAppID             = "bot"
 	StaleTokenErrCode      = -14
 	ReplyWindowExpiredCode = -2

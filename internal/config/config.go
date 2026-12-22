@@ -11,7 +11,7 @@ import (
 
 const (
 	AppName    = "siyuan-capture"
-	AppVersion = "0.1.0"
+	AppVersion = "0.2.0"
 )
 
 // Config holds static process configuration loaded from environment variables and *_FILE secrets.
@@ -103,7 +103,7 @@ func DefaultRuntimeSettings(cfg *Config) RuntimeSettings {
 		SiYuanURL:          siyuanURL,
 		SiYuanToken:        siyuanToken,
 		SiYuanTokenFromEnv: tokenFromEnv,
-		InboxRoot:          "收集箱",
+		InboxRoot:          "",
 		DailySubPath:       "随手记录",
 		BookmarksSubPath:   "网页收藏",
 		TodosSubPath:       "待办事项",

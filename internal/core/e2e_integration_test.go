@@ -143,7 +143,22 @@ func TestFullWeChatAllMediaTypesToSiYuanE2E(t *testing.T) {
 					"succFiles": []map[string]any{{"index": 0, "name": name, "path": "assets/" + name}},
 				},
 			})
-		case "/api/block/appendBlock":
+		case "/api/block/prependBlock":
+			var req struct{ Data string }
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			attrs := map[string]string{}
+			if m := ialRe.FindStringSubmatch(req.Data); len(m) == 2 {
+				for _, kv := range kvRe.FindAllStringSubmatch(m[1], -1) {
+					attrs[kv[1]] = kv[2]
+				}
+			}
+			syMu.Lock()
+			if id := attrs["id"]; id != "" {
+				syBlockAttrs[id] = attrs
+			}
+			syMu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": []map[string]any{{"doOperations": []map[string]any{{"id": attrs["id"]}}}}})
+		case "/api/block/insertBlock", "/api/block/appendBlock":
 			var req struct{ Data string }
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			attrs := map[string]string{}
@@ -420,6 +435,7 @@ func TestFullTelegramToSiYuanAndDecoupledReplyE2E(t *testing.T) {
 	var (
 		syMu           sync.Mutex
 		syDocs         = map[string]string{}
+		syBlockAttrs   = map[string]map[string]string{}
 		appendedBlocks []string
 	)
 	ialRe := regexp.MustCompile(`\{:\s*([^}]+)\}`)
@@ -473,7 +489,22 @@ func TestFullTelegramToSiYuanAndDecoupledReplyE2E(t *testing.T) {
 				name = files[0].Filename
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"succFiles": []map[string]any{{"index": 0, "name": name, "path": "assets/" + name}}}})
-		case "/api/block/appendBlock":
+		case "/api/block/prependBlock":
+			var req struct{ Data string }
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			attrs := map[string]string{}
+			if m := ialRe.FindStringSubmatch(req.Data); len(m) == 2 {
+				for _, kv := range kvRe.FindAllStringSubmatch(m[1], -1) {
+					attrs[kv[1]] = kv[2]
+				}
+			}
+			syMu.Lock()
+			if id := attrs["id"]; id != "" {
+				syBlockAttrs[id] = attrs
+			}
+			syMu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": []map[string]any{{"doOperations": []map[string]any{{"id": attrs["id"]}}}}})
+		case "/api/block/insertBlock", "/api/block/appendBlock":
 			var req struct{ Data string }
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			attrs := map[string]string{}
@@ -484,8 +515,22 @@ func TestFullTelegramToSiYuanAndDecoupledReplyE2E(t *testing.T) {
 			}
 			syMu.Lock()
 			appendedBlocks = append(appendedBlocks, req.Data)
+			if id := attrs["id"]; id != "" {
+				syBlockAttrs[id] = attrs
+			}
 			syMu.Unlock()
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": []map[string]any{{"doOperations": []map[string]any{{"id": attrs["id"]}}}}})
+		case "/api/attr/getBlockAttrs":
+			var req struct{ ID string }
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			syMu.Lock()
+			a, ok := syBlockAttrs[req.ID]
+			syMu.Unlock()
+			if !ok {
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": -1, "msg": "not found"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": a})
 		}
 	}))
 	defer sySrv.Close()

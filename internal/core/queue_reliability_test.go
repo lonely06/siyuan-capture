@@ -138,7 +138,9 @@ func TestWorkerPersistsUncertainAfterOperationDeadline(t *testing.T) {
 			result = map[string]any{"notebooks": []map[string]any{{"id": "nb1", "name": "模拟笔记本", "closed": false}}}
 		case "/api/filetree/resolveDocPath":
 			result = map[string]any{"status": "resolved", "resolved": map[string]any{"id": "20261218120000-doc0001"}}
-		case "/api/block/appendBlock":
+		case "/api/block/prependBlock":
+			result = []map[string]any{{"doOperations": []map[string]any{{"id": "20261218000000-hd00001"}}}}
+		case "/api/block/insertBlock", "/api/block/appendBlock":
 			appends.Add(1)
 			_, _ = io.Copy(io.Discard, r.Body)
 			select {
@@ -147,7 +149,14 @@ func TestWorkerPersistsUncertainAfterOperationDeadline(t *testing.T) {
 			}
 			return
 		case "/api/attr/getBlockAttrs":
-			result = map[string]string{"id": "20261218120000-block01", "custom-capture-id": "deadline"}
+			var req struct{ ID string }
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req.ID == "20261218120000-block01" {
+				result = map[string]string{"id": "20261218120000-block01", "custom-capture-id": "deadline"}
+			} else {
+				_ = json.NewEncoder(rw).Encode(map[string]any{"code": -1, "msg": "block not found"})
+				return
+			}
 		default:
 			rw.WriteHeader(http.StatusNotFound)
 			return

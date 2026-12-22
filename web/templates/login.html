@@ -5,21 +5,25 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>管理员登录 · 思源快记 siyuan-capture</title>
   <link rel="icon" href="/static/favicon.ico">
+  <link rel="icon" type="image/png" sizes="32x32" href="/static/icon-32.png">
   <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
   <div class="login-shell">
     <div class="card login-card">
-      <div style="text-align:center;">
-        <div class="logo-frame">
-          <img src="/static/logo-360.png" alt="siyuan-capture">
+      <div class="login-brand">
+        <div class="login-mark">
+          <img src="/static/icon-192.png" alt="siyuan-capture">
         </div>
-        <h2 style="margin-bottom:0.25rem;">思源快记 管理后台</h2>
-        <p class="muted" style="margin-top:0;font-size:0.88rem;">随处记录，归于思源 · 仅限本机或可信内网访问</p>
+        <h1>思源快记</h1>
+        <p>随处记录，归于思源 · 仅限本机或可信内网访问</p>
       </div>
 
       {{if .Error}}
-      <div class="alert alert-err">{{.Error}}</div>
+      <div class="alert alert-err" role="alert">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>
+        <div class="alert-body">{{.Error}}</div>
+      </div>
       {{end}}
 
       <form method="post" action="/login">
@@ -29,10 +33,13 @@
         </div>
         <div class="field">
           <label for="password">登录密码</label>
-          <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
-          <div class="hint">首次启动无固定默认密码，请查看容器控制台输出的一次性引导口令。</div>
+          <input id="password" name="password" type="password" autocomplete="current-password" placeholder="请输入管理后台密码" required autofocus>
+          <div class="hint">首次启动无固定默认密码，请查看容器日志输出的一次性引导口令。</div>
         </div>
-        <button type="submit" class="btn" style="width:100%;">登录管理后台</button>
+        <button type="submit" class="btn full-width" style="margin-top:0.35rem;">
+          登录管理后台
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
+        </button>
       </form>
     </div>
   </div>
