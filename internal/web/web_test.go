@@ -141,8 +141,14 @@ func TestWebSecurityAuthCSRFOneWayTokenAndHealth(t *testing.T) {
 		t.Fatalf("dashboard failed: code=%d", rec.Code)
 	}
 	body := rec.Body.String()
-	if !strings.Contains(body, "一次性引导口令") {
-		t.Fatalf("expected bootstrap password change warning banner")
+	if !strings.Contains(body, "一次性引导口令") || !strings.Contains(body, "toast-viewport") {
+		t.Fatalf("expected bootstrap password change warning toast")
+	}
+	req = httptest.NewRequest(http.MethodGet, "/static/ui.js", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected /static/ui.js to return 200, got %d", rec.Code)
 	}
 	csrfMatch := regexp.MustCompile(`name="csrf_token"\s+value="([a-f0-9]+)"`).FindStringSubmatch(body)
 	if len(csrfMatch) != 2 {
